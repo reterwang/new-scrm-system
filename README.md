@@ -74,7 +74,3 @@
 | `build_release.py` | 发布包构建脚本。 |
 | `launcher.py` | 源码与打包环境共用的启动入口，提供 `gateway` / `backend` 子命令。 |
 | `preview.mjs` | 静态资源预览脚本。 |
-
-## 相关文档
-
-- [AI 客服系统重设：架构与产品约定](https://zhuanspirit.feishu.cn/docx/Nlwwd5p6TogCbpxSlQjcu6HznOb)
