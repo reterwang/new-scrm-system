@@ -1,0 +1,219 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>管理中台</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body class="manager-page">
+  <div class="manager-shell">
+    <aside class="manager-sidebar" aria-label="管理中台导航">
+      <div class="manager-brand"><span class="brand-mark">客</span><strong>客服管理中台</strong></div>
+      <nav class="manager-nav" aria-label="中台页面">
+        <button type="button" class="nav-item" data-page="workbenches"><svg><use href="./icons.svg#i-layout"></use></svg><span>分组管理</span></button>
+        <button type="button" class="nav-item" data-page="accounts"><svg><use href="./icons.svg#i-users"></use></svg><span>企微账号</span></button>
+        <button type="button" class="nav-item" data-page="assets"><svg><use href="./icons.svg#i-bolt"></use></svg><span>资产</span></button>
+        <button type="button" class="nav-item" data-page="whitelists"><svg><use href="./icons.svg#i-check"></use></svg><span>白名单</span></button>
+        <button type="button" class="nav-item" data-page="general"><svg><use href="./icons.svg#i-sliders"></use></svg><span>通用设置</span></button>
+        <button type="button" class="nav-item" data-page="commands"><svg><use href="./icons.svg#i-paperclip"></use></svg><span>常用命令</span></button>
+      </nav>
+      <div class="sidebar-bottom">
+        <a class="nav-item" href="/index.html" target="_blank" rel="noopener"><svg><use href="./icons.svg#i-open"></use></svg><span>打开客服工作台</span></a>
+      </div>
+    </aside>
+
+    <div class="manager-content">
+      <header class="topbar">
+        <h1 id="pageTitle">工作台</h1>
+        <span class="topbar-note" id="callbackAddress" title="把微灵的回调地址设为这个值"></span>
+      </header>
+
+      <main class="admin-main">
+        <section class="page-section" id="page-workbenches">
+          <div class="section-actions">
+            <p>一个分组对应一个客服入口链接，链接内可以切换它包含的企微账号。</p>
+            <button class="btn btn-primary" type="button" id="createWorkspaceButton"><svg><use href="./icons.svg#i-plus"></use></svg>新建分组</button>
+          </div>
+          <div class="workspace-list" id="workspaceCards"></div>
+        </section>
+
+        <section class="page-section" id="page-accounts" hidden>
+          <div class="section-actions">
+            <p>登录状态是账号的基础状态；一个微灵可以挂载多个企微账号。</p>
+            <label class="searchbox"><svg><use href="./icons.svg#i-search"></use></svg><input id="accountSearch" type="search" aria-label="搜索企微账号" placeholder="搜索账号"></label>
+          </div>
+          <div class="table-wrap">
+            <table class="account-table">
+              <thead><tr><th>企微账号</th><th>微灵节点</th><th>Client ID</th><th>登录状态</th><th>所属分组</th><th></th></tr></thead>
+              <tbody id="accountRows"></tbody>
+            </table>
+          </div>
+        </section>
+
+        <section class="page-section" id="page-assets" hidden>
+          <div class="section-actions">
+            <p>所有分组共用的外部服务，在这里配置一次，各分组的功能直接选用。</p>
+            <button class="btn btn-primary" type="button" id="addAssetButton"><svg><use href="./icons.svg#i-plus"></use></svg>添加资产</button>
+          </div>
+          <h2 class="asset-group-title">应用机器人</h2>
+          <div class="asset-list" id="assetList-feishu"></div>
+          <h2 class="asset-group-title">AI 服务</h2>
+          <div class="asset-list" id="assetList-ai"></div>
+          <h2 class="asset-group-title">飞书表</h2>
+          <div class="asset-list" id="assetList-table"></div>
+        </section>
+
+        <section class="page-section" id="page-whitelists" hidden>
+          <div class="section-actions">
+            <p>所有分组共用的群名单。每份白名单用飞书机器人从一张表里读出一列群 ID，分组在自己的设置里选用。</p>
+            <button class="btn btn-primary" type="button" id="addWhitelistButton"><svg><use href="./icons.svg#i-plus"></use></svg>添加白名单</button>
+          </div>
+          <div class="asset-list" id="whitelistList"></div>
+        </section>
+
+        <section class="page-section" id="page-general" hidden>
+          <div class="section-actions">
+            <p>与分组无关的全局配置。</p>
+          </div>
+          <section class="feature">
+            <div class="feature-head"><h2>AI Runtime</h2>
+              <button class="help-dot" type="button" aria-label="AI Runtime 说明" title="生成 AI 建议回复的独立服务。">?</button></div>
+            <div class="feature-body">
+              <div class="field-row"><label for="runtimeUrl">服务地址</label><div>
+                <input class="input" id="runtimeUrl" placeholder="http://192.168.24.70:18119">
+                <p class="field-hint">「AI 建议回复」功能使用这个地址。</p></div></div>
+              <div class="field-row"><label></label><div>
+                <button class="btn btn-primary" type="button" id="saveRuntimeButton">保存</button>
+                <span class="save-note" id="runtimeSaved" aria-live="polite"></span></div></div>
+            </div>
+          </section>
+        </section>
+
+        <section class="page-section" id="page-commands" hidden>
+          <div class="section-actions">
+            <p>接入一台新的电脑时常用的命令。命令里的地址和端口取自本系统的当前配置，直接复制使用。</p>
+          </div>
+          <div class="asset-list" id="commandList"></div>
+        </section>
+
+        <section class="page-section" id="page-group-settings" hidden>
+          <div class="section-actions section-actions--settings">
+            <div>
+              <button class="text-btn" type="button" id="backToGroups"><svg><use href="./icons.svg#i-layout"></use></svg>返回分组管理</button>
+              <h2 class="group-title" id="groupSettingsTitle">分组设置</h2>
+              <p>加入这个分组的账号都按这里的设置工作。</p>
+            </div>
+            <div class="cluster">
+              <button class="btn" type="button" id="loadTemplateButton">载入模板</button>
+              <button class="btn" type="button" id="saveTemplateButton">保存为模板</button>
+              <button class="btn btn-primary" type="button" id="saveSettingsButton">保存设置</button>
+            </div>
+          </div>
+          <div class="settings-grid" id="groupSettings"></div>
+          <p class="save-note" id="settingsSaved" aria-live="polite"></p>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <dialog class="modal" id="workspaceDialog">
+    <form method="dialog" id="workspaceForm">
+      <div class="modal-head"><h2>新建工作台</h2><button class="icon-btn" type="button" id="closeWorkspaceDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <label class="field" for="workspaceNameInput">名称</label>
+      <input class="input" id="workspaceNameInput" required maxlength="32" placeholder="例如：华东客服组">
+      <label class="field" for="workspaceSlugInput">链接</label>
+      <div class="url-input"><span>/index.html?workspace=</span><input class="input" id="workspaceSlugInput" required maxlength="36"></div>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelWorkspace">取消</button><button class="btn btn-primary" type="submit">创建</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="membershipDialog">
+    <form method="dialog" id="membershipForm">
+      <div class="modal-head"><h2 id="membershipTitle">管理账号</h2><button class="icon-btn" type="button" id="closeMembershipDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <div class="membership-options" id="membershipOptions"></div>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelMembership">取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="groupAssignDialog">
+    <form method="dialog" id="groupAssignForm">
+      <div class="modal-head"><h2 id="groupAssignTitle">调整所属分组</h2><button class="icon-btn" type="button" id="closeGroupAssignDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <p class="modal-note" id="groupAssignNote"></p>
+      <div class="membership-options" id="groupAssignOptions"></div>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelGroupAssign">取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="whitelistDialog">
+    <form method="dialog" id="whitelistForm">
+      <div class="modal-head"><h2 id="whitelistDialogTitle">添加白名单</h2><button class="icon-btn" type="button" id="closeWhitelistDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <label class="field" for="whitelistName">名称</label>
+      <input class="input" id="whitelistName" required maxlength="32" placeholder="例如：挑货市场群、会员客户群">
+      <label class="field" for="whitelistBot">使用的机器人</label>
+      <select class="input" id="whitelistBot"></select>
+      <label class="field" for="whitelistTable">飞书表</label>
+      <div class="column-row">
+        <select class="input" id="whitelistTable"></select>
+        <button class="btn" type="button" id="openWhitelistTables" title="到「资产」页添加飞书表">管理飞书表</button>
+      </div>
+      <p class="field-hint">从已登记的飞书表里选择。还没有这张表时，先到「资产」页的「飞书表」里添加，粘贴一次表地址即可。</p>
+      <label class="field" for="whitelistColumn">列名</label>
+      <div class="column-row">
+        <input class="input" id="whitelistColumn" required placeholder="例如：群id">
+        <button class="btn" type="button" id="loadWhitelistColumns" title="从表里读出所有列名">读取列名</button>
+      </div>
+      <p class="field-hint">表里存放群 ID 的那一列。可以先读取列名，再从列表里选择。</p>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelWhitelist">取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="assetDialog">
+    <form method="dialog" id="assetForm">
+      <div class="modal-head"><h2 id="assetDialogTitle">添加资产</h2><button class="icon-btn" type="button" id="closeAssetDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <label class="field" for="assetKind">类型</label>
+      <select class="input" id="assetKind">
+        <option value="ai">AI 服务</option>
+        <option value="feishu">应用机器人</option>
+        <option value="table">飞书表</option>
+      </select>
+      <label class="field" for="assetName">名称</label>
+      <input class="input" id="assetName" required maxlength="32" placeholder="例如：TokenHub、客服通知机器人">
+      <div id="assetFields"></div>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelAsset">取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="templateDialog">
+    <form method="dialog" id="templateForm">
+      <div class="modal-head"><h2 id="templateDialogTitle">保存为模板</h2><button class="icon-btn" type="button" id="closeTemplateDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <label class="field" for="templateName">模板名称</label>
+      <input class="input" id="templateName" required maxlength="32" placeholder="例如：客服标准、自由市场标准">
+      <div class="modal-actions"><button class="btn" type="button" id="cancelTemplate">取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="loadTemplateDialog">
+    <form method="dialog" id="loadTemplateForm">
+      <div class="modal-head"><h2>载入模板</h2><button class="icon-btn" type="button" id="closeLoadTemplateDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <p class="modal-note">载入后会替换当前页面的设置，点「保存设置」后才会生效。</p>
+      <div class="template-options" id="templateOptions"></div>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelLoadTemplate">取消</button><button class="btn btn-primary" type="submit">载入</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal modal--wide" id="quickInputDialog">
+    <div class="modal-head"><h2 id="quickInputDialogTitle">快捷输入</h2><button class="icon-btn" type="button" id="closeQuickInputDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+    <p class="modal-note" id="quickInputDialogNote"></p>
+    <div class="quick-input-list" id="quickInputList"></div>
+    <div class="modal-actions">
+      <button class="btn" type="button" id="addQuickInput"><svg><use href="./icons.svg#i-plus"></use></svg>添加一条</button>
+      <button class="btn btn-primary" type="button" id="closeQuickInputButton">完成</button>
+    </div>
+  </dialog>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./manager.js" defer></script>
+  <script src="./settings.js" defer></script>
+</body>
+</html>

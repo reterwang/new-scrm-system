@@ -1,0 +1,27 @@
+# Runtime data and local credentials
+data/
+*.db
+*.db-shm
+*.db-wal
+secrets.json
+secrets.bin
+.env
+.env.*
+
+# Python caches and local tooling
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Build and deployment artifacts
+build/
+release/
+dist/
+
+# Local editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

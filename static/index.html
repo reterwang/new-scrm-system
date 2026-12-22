@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>客服工作台</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body class="chat-page">
+  <div class="chat-shell">
+    <nav class="account-rail" aria-label="企微账号">
+      <div class="account-stack" id="accountRail"></div>
+      <span class="rail-rule" aria-hidden="true"></span>
+      <!-- 会话类型筛选：全部对话、群聊、私聊三项中始终选中一项。选「全部对话」时显示混合列表；再点一次已选中的群聊或私聊也回到全部 -->
+      <button class="rail-avatar rail-filter" type="button" id="allFilterButton" aria-label="全部对话" title="显示全部对话" aria-pressed="false"><svg><use href="./icons.svg#i-inbox"></use></svg><span class="rail-badge" data-type-badge="" hidden></span></button>
+      <button class="rail-avatar rail-filter" type="button" id="groupFilterButton" aria-label="群聊" title="只看群聊" aria-pressed="false"><svg><use href="./icons.svg#i-users"></use></svg><span class="rail-badge" data-type-badge="group" hidden></span></button>
+      <button class="rail-avatar rail-filter" type="button" id="privateFilterButton" aria-label="私聊" title="只看私聊" aria-pressed="false"><svg><use href="./icons.svg#i-user"></use></svg><span class="rail-badge" data-type-badge="private" hidden></span></button>
+      <!-- 当前账号自己的快捷输入 -->
+      <button class="rail-avatar" type="button" id="quickInputButton" aria-label="配置快捷输入" title="配置快捷输入"><svg><use href="./icons.svg#i-edit"></use></svg></button>
+      <button class="rail-avatar" type="button" aria-label="帮助" title="按 / 搜索会话"><svg><use href="./icons.svg#i-help"></use></svg></button>
+    </nav>
+
+    <aside class="chat-list" aria-label="会话列表">
+      <header class="chat-list-head">
+        <div>
+          <!-- 这里不预填示例内容：页面加载时真实数据还没回来，预填的内容会先显示一下再被替换 -->
+          <h1 id="workspaceName">加载中…</h1>
+          <p id="activeAccountName"></p>
+        </div>
+        <div class="list-actions" id="listActions">
+          <button class="icon-btn" type="button" id="listMore" aria-label="当前账号的会话操作" title="当前账号的会话操作" aria-haspopup="menu" aria-expanded="false" aria-controls="listMoreMenu" disabled><svg aria-hidden="true"><use href="./icons.svg#i-more"></use></svg></button>
+          <div class="menu list-actions-menu" id="listMoreMenu" role="menu" aria-labelledby="listMore" hidden>
+            <button type="button" role="menuitemcheckbox" tabindex="-1" aria-checked="true" data-list-action="toggle-unread" id="toggleGroupUnread"><span>显示群聊未读</span><span class="toggle" aria-hidden="true"></span></button>
+          </div>
+        </div>
+      </header>
+      <label class="searchbox">
+        <svg><use href="./icons.svg#i-search"></use></svg>
+        <input id="conversationSearch" type="search" aria-label="搜索会话" placeholder="搜索">
+      </label>
+      <div class="filter-row" role="tablist" aria-label="会话筛选">
+        <button type="button" class="filter-pill is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
+        <button type="button" class="filter-pill" data-filter="unread" role="tab" aria-selected="false">未读 <span id="unreadCount">0</span></button>
+        <button type="button" class="filter-pill" data-filter="pending" role="tab" aria-selected="false">待回复 <span id="pendingCount">0</span></button>
+      </div>
+      <div class="conversation-list" id="conversationList" role="list"></div>
+    </aside>
+
+    <main class="chat-main" aria-label="当前会话">
+      <header class="chat-head">
+        <div class="chat-person">
+          <h2 id="contactName"></h2>
+          <span class="chat-tag" id="accountTag"></span>
+        </div>
+        <div class="cluster">
+          <span class="state" id="conversationState"></span>
+          <button class="icon-btn" type="button" id="detailsToggle" aria-label="客户信息" title="客户信息" aria-expanded="false"><svg><use href="./icons.svg#i-info"></use></svg></button>
+          <button class="icon-btn" type="button" aria-label="更多" title="更多"><svg><use href="./icons.svg#i-more"></use></svg></button>
+        </div>
+      </header>
+
+      <div class="message-scroller" id="messageScroller" aria-live="polite" aria-label="消息记录"></div>
+
+      <form class="composer" id="replyForm">
+        <div class="suggestion" id="suggestion" hidden></div>
+        <div class="composer-toolbar">
+          <div class="cluster">
+            <button class="icon-btn" type="button" id="attachButton" aria-label="发送图片" title="发送图片"><svg><use href="./icons.svg#i-image"></use></svg></button>
+            <button class="icon-btn icon-btn--text" type="button" id="mentionButton" aria-label="提醒群成员" title="提醒群成员" aria-expanded="false" aria-controls="mentionMenu" hidden>@</button>
+            <button class="icon-btn" type="button" id="emojiButton" aria-label="表情" title="表情"><svg><use href="./icons.svg#i-emoji"></use></svg></button>
+            <button class="text-btn" type="button" id="quickReplyButton" aria-expanded="false" aria-controls="quickReplyMenu">快捷输入<svg><use href="./icons.svg#i-more"></use></svg></button>
+            <div class="menu" id="quickReplyMenu" hidden></div>
+            <div class="menu mention-menu" id="mentionMenu" hidden>
+              <input class="mention-search" id="mentionSearch" type="search" aria-label="搜索群成员" placeholder="搜索群成员">
+              <div class="mention-list" id="mentionList"></div>
+            </div>
+            <input id="attachmentInput" type="file" accept="image/*" multiple hidden>
+          </div>
+        </div>
+        <div class="composer-box">
+          <textarea id="replyText" rows="2" aria-label="输入回复" placeholder="输入消息，Enter 发送（需确认）"></textarea>
+          <button class="send-btn" type="submit" aria-label="发送" title="发送"><svg><use href="./icons.svg#i-send"></use></svg></button>
+        </div>
+        <div class="mention-strip" id="mentionStrip" hidden></div>
+        <div class="attachment-strip" id="attachmentStrip" hidden></div>
+      </form>
+    </main>
+
+    <aside class="context-panel" id="contextPanel" aria-label="客户信息" hidden>
+      <header class="context-head">
+        <h2>客户信息</h2>
+        <button class="icon-btn" type="button" id="closeContext" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button>
+      </header>
+      <div class="context-body" id="contextBody"></div>
+    </aside>
+  </div>
+
+  <dialog class="image-preview" id="imagePreview" aria-label="图片预览">
+    <button type="button" class="icon-btn" id="closeImagePreview" aria-label="关闭图片预览" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button>
+    <img id="previewImage" alt="图片预览">
+  </dialog>
+
+  <!-- 当前账号自己的快捷输入管理 -->
+  <dialog class="quick-panel" id="quickPanel" aria-label="快捷输入设置">
+    <div class="quick-panel-head">
+      <div><h2>快捷输入</h2><p id="quickPanelNote"></p></div>
+      <button type="button" class="icon-btn" id="closeQuickPanel" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button>
+    </div>
+    <div class="quick-panel-list" id="quickPanelList"></div>
+    <div class="quick-panel-foot">
+      <button type="button" class="btn" id="addQuickPanelItem"><svg><use href="./icons.svg#i-plus"></use></svg>添加一条</button>
+      <span class="quick-panel-tip">这里只设置这个账号自己的快捷输入。分组共用的在管理中台的分组设置里。</span>
+    </div>
+  </dialog>
+  <input id="quickPanelFileInput" type="file" accept="image/*" multiple hidden>
+
+  <!-- 从通知卡片打开时，同一个企微会话在几个账号下都有记录：让客服选择要打开哪个账号 -->
+  <dialog class="modal send-confirm" id="sendConfirm" aria-label="确认发送">
+    <form method="dialog" id="sendConfirmForm">
+      <div class="modal-head"><h2>确认发送消息？</h2></div>
+      <p class="modal-note" id="sendConfirmNote">请确认内容无误后再发送。</p>
+      <div class="send-confirm-preview" id="sendConfirmPreview"></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" id="sendConfirmCancel">取消</button>
+        <button type="submit" class="btn btn-primary" id="sendConfirmOk" autofocus>确认发送</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog class="modal account-picker" id="accountPicker" aria-label="选择账号">
+    <form method="dialog">
+      <div class="modal-head"><h2>选择账号</h2></div>
+      <p class="modal-note" id="accountPickerNote"></p>
+      <div class="account-picker-list" id="accountPickerList"></div>
+      <div class="modal-actions"><button type="button" class="btn" id="accountPickerCancel">取消</button></div>
+    </form>
+  </dialog>
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="./app.js" defer></script>
+</body>
+</html>
