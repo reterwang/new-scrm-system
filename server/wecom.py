@@ -198,12 +198,16 @@ def first_cdn(data: dict[str, Any]) -> dict | None:
     return None
 
 
-def probe_account(client_id: int, node_ip: str = "127.0.0.1", http_port: int | None = None) -> dict[str, str] | None:
-    """向微灵查询某个 Client 当前登录的企微账号。查询失败返回 None。"""
+def probe_account(client_id: int, node_ip: str = "127.0.0.1", http_port: int | None = None,
+                  *, raise_on_error: bool = False) -> dict[str, str] | None:
+    """查询登录账号；登录检测保留传输错误，避免把查询失败当作账号退出。"""
     try:
         result = exec_command(node_ip, client_id, PROBE_COMMAND, {}, http_port=http_port, timeout=4.0, get_data=True)
     except WelingError as exc:
-        logger.info("微灵账号查询失败 client=%s: %s", client_id, exc)
+        logger.info("微灵账号查询失败 node=%s port=%s client=%s: %s",
+                    node_ip, http_port or DEFAULT_WELING_PORT, client_id, exc)
+        if raise_on_error:
+            raise
         return None
     info = result.get("data")
     if not isinstance(info, dict):
@@ -230,8 +234,8 @@ def check_login_status(db: Database) -> dict[str, int]:
     """主动检测每个账号的登录状态，返回 {已登录: 数量, 未登录: 数量}。
 
     收到回调会把账号标成已登录，但微灵断开、企微退出后不会有任何通知，
-    所以定时向每台电脑上的微灵查询一次。查不到账号、或查到的不是这个账号登记的企微 ID
-    （这个 Client 换成别的企微账号登录了），都算未登录。
+    所以定时向每台电脑上的微灵查询一次。明确查不到账号、或查到的不是登记的企微 ID
+    （这个 Client 换成别的企微账号登录了），才算未登录。超时或接口错误保留原状态。
     """
     result = {1: 0, 0: 0}
     with active_work() as admitted:
@@ -250,26 +254,34 @@ def check_account_login(db: Database, account) -> int | None:
     """每个账号单独取得处理权，切换无需等待整轮账号检测。"""
     try:
         endpoint = account_endpoint(db, int(account["id"]), account["node_ip"])
-        info = probe_account(endpoint[1], endpoint[0], endpoint[2])
-        if info and not (account["user_id"] or "").strip():
+        info = probe_account(endpoint[1], endpoint[0], endpoint[2], raise_on_error=True)
+        expected = (account["user_id"] or "").strip()
+        if info and not expected:
             save_account_info(db, int(account["id"]), info, endpoint[0], endpoint[1], endpoint[2])
             return 1
+        logged_in = 1 if info and info["user_id"] == expected else 0
+        if logged_in:
+            # 已确认身份的账号只补名称，不重写节点、Client 和命令端口。
+            missing_names = {
+                key: info[key] for key in ("username", "corp_name")
+                if not (account[key] or "").strip() and info[key]
+            }
+            if missing_names:
+                assignments = ", ".join(
+                    f"{key} = CASE WHEN TRIM(COALESCE({key}, '')) = '' THEN ? ELSE {key} END"
+                    for key in missing_names)
+                db.execute(f"UPDATE accounts SET {assignments}, updated_at = ? WHERE id = ? AND user_id = ?",
+                           (*missing_names.values(), now_ts(), int(account["id"]), expected))
+            elif not (account["username"] or "").strip() and not info["username"]:
+                logger.info("账号已登录但微灵未返回名称 account=%s", account["id"])
+        if bool(account["logged_in"]) != bool(logged_in):
+            db.execute("UPDATE accounts SET logged_in = ?, updated_at = ? WHERE id = ?",
+                       (logged_in, now_ts(), int(account["id"])))
+            logger.info("账号登录状态变为 %s account=%s", "已登录" if logged_in else "未登录", account["id"])
+        return logged_in
     except Exception as exc:
-        logger.warning("检测登录状态出错 account=%s: %s", account["id"], exc)
+        logger.warning("检测登录状态失败，保留原状态 account=%s: %s", account["id"], exc)
         return None
-    expected = (account["user_id"] or "").strip()
-    logged_in = 1 if info and (not expected or info["user_id"] == expected) else 0
-    if logged_in and expected == info["user_id"] and (
-            not (account["username"] or "").strip() or not (account["corp_name"] or "").strip()):
-        if info["username"] or info["corp_name"]:
-            save_account_info(db, int(account["id"]), info, endpoint[0], endpoint[1], endpoint[2])
-        else:
-            logger.info("账号已登录但微灵未返回名称 account=%s", account["id"])
-    if bool(account["logged_in"]) != bool(logged_in):
-        db.execute("UPDATE accounts SET logged_in = ?, updated_at = ? WHERE id = ?",
-                   (logged_in, now_ts(), int(account["id"])))
-        logger.info("账号登录状态变为 %s account=%s", "已登录" if logged_in else "未登录", account["id"])
-    return logged_in
 
 
 def start_login_checks(db: Database) -> None:
@@ -505,23 +517,21 @@ def ensure_account(db: Database, ip: str, client_id: int, http_port: int | None 
         (ip, client_id, http_port, now, now),
     )
     row = db.query_one(
-        "SELECT id, user_id, logged_in FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id),
+        "SELECT id, user_id, logged_in, http_port FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id),
     )
     account_id = int(row["id"])
-    if http_port:
-        db.execute("UPDATE accounts SET http_port = ?, updated_at = ? WHERE id = ? AND http_port IS NOT ?",
-                   (http_port, now, account_id, http_port))
+    # 已有账号只使用已配置的命令端口，不接受回调携带的端口覆盖。
+    command_port = row["http_port"]
     if not row["logged_in"]:
         # 账号掉线后，微灵的回调又到了，说明这个账号已经重新登录
         db.execute("UPDATE accounts SET logged_in = 1, updated_at = ? WHERE id = ?", (now, account_id))
-        row = db.query_one("SELECT id, user_id, logged_in FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id))
     if row["user_id"]:
         return account_id
 
-    info = probe_account(client_id, ip, http_port)
+    info = probe_account(client_id, ip, command_port)
     if not info:
         return account_id
-    return save_account_info(db, account_id, info, ip, client_id, http_port)
+    return save_account_info(db, account_id, info, ip, client_id, command_port)
 
 
 def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: str,
@@ -551,8 +561,8 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
         # 这个企微账号现在是从新的地址和 Client ID 发来回调的，改过来；回调到了说明它已经登录
         connection.execute(
             "UPDATE accounts SET user_id = ?, username = ?, corp_name = ?, node_ip = ?, client_id = ?, "
-            "http_port = COALESCE(?, http_port), logged_in = 1, updated_at = ? WHERE id = ?",
-            (info["user_id"], username, corp_name, ip, client_id, http_port, now, keep_id),
+            "logged_in = 1, updated_at = ? WHERE id = ?",
+            (info["user_id"], username, corp_name, ip, client_id, now, keep_id),
         )
         problems = connection.execute("PRAGMA foreign_key_check").fetchall()
         if problems:

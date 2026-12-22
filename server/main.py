@@ -190,15 +190,9 @@ def store_callback(event, client_ip):
     db = app.state.db
     if client_id is None:
         return PlainTextResponse("ok")
-    data = event.get("data") if isinstance(event, dict) else None
-    endpoint = data if isinstance(data, dict) else {}
-    http_port = endpoint.get("http_port") or endpoint.get("httpPort")
-    try:
-        http_port = int(http_port) if http_port else None
-    except (TypeError, ValueError):
-        http_port = None
+    # 回调中的 http_port/httpPort 属于企微内部服务，不能覆盖微灵命令接口配置。
     wecom.ensure_node(db, client_ip)
-    account_id = wecom.ensure_account(db, client_ip, client_id, http_port)
+    account_id = wecom.ensure_account(db, client_ip, client_id)
 
     message = wecom.extract_message(event, client_ip)
     if message is None:
