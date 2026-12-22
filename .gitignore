@@ -1,3 +1,6 @@
+# Local project documentation
+/docs/
+
 # Runtime data and local credentials
 data/
 *.db
