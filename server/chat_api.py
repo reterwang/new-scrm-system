@@ -1,10 +1,15 @@
 """客服页读取的数据：工作台信息、会话、消息和 AI 建议。"""
 from __future__ import annotations
 
+import csv
+import io
 import json
+import re
 from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, StrictBool
 
 from .conversation_identity import (
@@ -60,6 +65,95 @@ def require_workspace_account(connection, slug: str, account_id: int):
     ).fetchone()
     if found is None:
         raise HTTPException(404, "账号不属于当前工作台")
+
+
+def csv_cell(value) -> str:
+    text = "" if value is None else str(value)
+    if text.lstrip().startswith(("=", "+", "-", "@", "\t", "\r", "\n")):
+        return "'" + text
+    return text
+
+
+def private_name_map(db, account_id: int, account_name: str, user_id: str) -> dict[str, str]:
+    names: dict[str, str] = {}
+    peer_ids: dict[str, set[str]] = {}
+    for row in db.query_all(
+            "SELECT m.conversation_id, m.sender_id, m.sender_name, c.wecom_conversation_id, c.display_name "
+            "FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id AND c.account_id = m.account_id "
+            "WHERE m.account_id = ? AND (c.conversation_type = 'private' OR "
+            "(c.conversation_type = 'customer_service' AND substr(c.wecom_conversation_id, 1, 2) = 'S:')) "
+            "AND m.direction = 'in' AND m.sender_name IS NOT NULL AND m.sender_name != '' ORDER BY m.id DESC",
+            (str(account_id),)):
+        cid = row["conversation_id"]
+        if cid in names:
+            continue
+        ids = peer_ids.setdefault(cid, private_peer_ids(row["wecom_conversation_id"], user_id))
+        nickname = private_sender_name(row["sender_id"], row["sender_name"], ids, user_id, account_name,
+                                       row["wecom_conversation_id"])
+        if nickname:
+            names[cid] = nickname
+    return names
+
+
+def private_csv_rows(db, account_id: int):
+    account = db.query_one(
+        "SELECT id, username, corp_name, user_id FROM accounts WHERE id = ?", (str(account_id),))
+    if not account:
+        return None, None
+    account_name = account["username"] or account["corp_name"] or f"账号 {account_id}"
+    names = private_name_map(db, account_id, account_name, account["user_id"] or "")
+    rows = db.query_all(
+        "SELECT c.conversation_id, c.wecom_conversation_id, c.display_name, c.conversation_type, "
+        "m.id AS message_row_id, m.message_id, m.direction, m.sender_id, m.sender_name, "
+        "m.content, m.message_type, m.send_time, m.received_at, m.image_file, m.mentions "
+        "FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+        "AND c.account_id = m.account_id WHERE m.account_id = ? "
+        "AND (c.conversation_type = 'private' OR "
+        "(c.conversation_type = 'customer_service' AND substr(c.wecom_conversation_id, 1, 2) = 'S:')) "
+        "ORDER BY c.last_message_at, m.id", (str(account_id),))
+    return account_name, account["user_id"] or "", names, rows
+
+
+@router.get("/accounts/{account_id}/private-messages/export")
+def export_private_messages(account_id: int, workspaceSlug: str, request: Request):
+    """导出当前账号全部私聊消息，不受工作台筛选、搜索和分页影响。"""
+    db = get_db(request)
+    with db.connection() as connection:
+        require_workspace_account(connection, workspaceSlug, account_id)
+    account_name, self_id, names, rows = private_csv_rows(db, account_id)
+    output = io.StringIO(newline="")
+    writer = csv.writer(output, lineterminator="\r\n")
+    writer.writerow(["账号", "内部会话ID", "企微会话ID", "会话名称", "会话类型", "消息行号",
+                     "消息ID", "消息时间", "接收时间", "方向", "发送者ID", "发送者名称",
+                     "消息类型", "消息内容", "图片地址", "@成员"])
+    for row in rows:
+        mentions = safe_json_list(row["mentions"])
+        wecom_id = row["wecom_conversation_id"]
+        peer_ids = private_peer_ids(wecom_id, self_id)
+        peer_id = next(iter(peer_ids)) if len(peer_ids) == 1 else ""
+        stored = row["display_name"] or wecom_id
+        display_name = "" if stored.strip() in peer_ids else valid_peer_name(
+            stored, peer_id, self_id, account_name, wecom_id)
+        display_name = display_name or names.get(row["conversation_id"]) or peer_id or wecom_id
+        image_url = ""
+        if row["image_file"]:
+            from .main import local_base_url
+            image_url = f"{local_base_url()}/media/{quote(row['image_file'])}"
+        writer.writerow([csv_cell(account_name), csv_cell(row["conversation_id"]),
+                         csv_cell(row["wecom_conversation_id"]), csv_cell(display_name),
+                         "私聊", row["message_row_id"], csv_cell(row["message_id"]),
+                         csv_cell(format_time(row["send_time"])), csv_cell(format_time(row["received_at"])),
+                         "收到" if row["direction"] == "in" else "发出", csv_cell(row["sender_id"]),
+                         csv_cell(row["sender_name"]), csv_cell(row["message_type"]),
+                         csv_cell(row["content"]),
+                         image_url,
+                         csv_cell(json.dumps(mentions, ensure_ascii=False))])
+    filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", account_name)[:80] or f"account-{account_id}"
+    headers = {
+        "Content-Disposition": f"attachment; filename=private-messages-{account_id}.csv; filename*=UTF-8''{quote(filename)}-private-messages.csv",
+        "Cache-Control": "no-store",
+    }
+    return StreamingResponse(iter([output.getvalue().encode("utf-8-sig")]), media_type="text/csv", headers=headers)
 
 
 @router.put("/accounts/{account_id}/group-unread")

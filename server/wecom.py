@@ -226,8 +226,35 @@ def probe_account(client_id: int, node_ip: str = "127.0.0.1", http_port: int | N
     }
 
 
+def probe_account_connection(client_id: int, node_ip: str, http_port: int | None = None,
+                             expected_user_id: str = "") -> tuple[dict[str, str] | None, int]:
+    """验证命令接口及账号身份；旧端口失效时只回查默认接口，不采信回调端口。"""
+    last_error = None
+    answered = None
+    for port in dict.fromkeys((http_port or DEFAULT_WELING_PORT, DEFAULT_WELING_PORT)):
+        try:
+            info = probe_account(client_id, node_ip, port, raise_on_error=True)
+        except WelingError as exc:
+            last_error = exc
+            continue
+        if info and (not expected_user_id or info["user_id"] == expected_user_id):
+            return info, port
+        answered = (info, port)
+    if answered is not None:
+        return answered
+    raise last_error or WelingError("无法验证微灵账号命令接口")
+
+
 # 登录状态每隔多久检测一次（秒）
 LOGIN_CHECK_SECONDS = 30
+_callback_account_checks: dict[tuple, float] = {}
+_callback_account_checks_lock = threading.Lock()
+_account_connection_locks: dict[tuple, threading.RLock] = {}
+
+
+def account_connection_lock(db: Database, ip: str, client_id: int):
+    with _callback_account_checks_lock:
+        return _account_connection_locks.setdefault((str(db.path), ip, client_id), threading.RLock())
 
 
 def check_login_status(db: Database) -> dict[str, int]:
@@ -241,7 +268,9 @@ def check_login_status(db: Database) -> dict[str, int]:
     with active_work() as admitted:
         if not admitted:
             return result
-        accounts = db.query_all("SELECT id, node_ip, client_id, http_port, user_id, username, corp_name, logged_in FROM accounts")
+        accounts = db.query_all(
+            "SELECT id, node_ip, client_id, http_port, user_id, username, corp_name, logged_in "
+            "FROM accounts WHERE client_id > 0")
     for account in accounts:
         logged_in = check_account_login(db, account)
         if logged_in is not None:
@@ -251,33 +280,47 @@ def check_login_status(db: Database) -> dict[str, int]:
 
 @active_task
 def check_account_login(db: Database, account) -> int | None:
-    """每个账号单独取得处理权，切换无需等待整轮账号检测。"""
+    """每轮重新验证账号与命令端口，查询失败不改变已有登录状态。"""
     try:
-        endpoint = account_endpoint(db, int(account["id"]), account["node_ip"])
-        info = probe_account(endpoint[1], endpoint[0], endpoint[2], raise_on_error=True)
+        account = db.query_one("SELECT * FROM accounts WHERE id = ?", (int(account["id"]),))
+        if account is None or int(account["client_id"]) <= 0:
+            return None
         expected = (account["user_id"] or "").strip()
+        info, command_port = probe_account_connection(
+            int(account["client_id"]), account["node_ip"], account["http_port"], expected)
         if info and not expected:
-            save_account_info(db, int(account["id"]), info, endpoint[0], endpoint[1], endpoint[2])
+            save_account_info(db, int(account["id"]), info, account["node_ip"], account["client_id"], command_port)
             return 1
         logged_in = 1 if info and info["user_id"] == expected else 0
+        values = {"logged_in": logged_in}
         if logged_in:
-            # 已确认身份的账号只补名称，不重写节点、Client 和命令端口。
-            missing_names = {
+            values["http_port"] = command_port
+            values.update({
                 key: info[key] for key in ("username", "corp_name")
                 if not (account[key] or "").strip() and info[key]
-            }
-            if missing_names:
-                assignments = ", ".join(
-                    f"{key} = CASE WHEN TRIM(COALESCE({key}, '')) = '' THEN ? ELSE {key} END"
-                    for key in missing_names)
-                db.execute(f"UPDATE accounts SET {assignments}, updated_at = ? WHERE id = ? AND user_id = ?",
-                           (*missing_names.values(), now_ts(), int(account["id"]), expected))
-            elif not (account["username"] or "").strip() and not info["username"]:
-                logger.info("账号已登录但微灵未返回名称 account=%s", account["id"])
-        if bool(account["logged_in"]) != bool(logged_in):
-            db.execute("UPDATE accounts SET logged_in = ?, updated_at = ? WHERE id = ?",
-                       (logged_in, now_ts(), int(account["id"])))
-            logger.info("账号登录状态变为 %s account=%s", "已登录" if logged_in else "未登录", account["id"])
+            })
+        if any(account[key] != value for key, value in values.items()):
+            assignments = []
+            for key in values:
+                if key in {"username", "corp_name"}:
+                    assignments.append(f"{key} = CASE WHEN TRIM(COALESCE({key}, '')) = '' THEN ? ELSE {key} END")
+                else:
+                    assignments.append(f"{key} = ?")
+            with db.transaction() as connection:
+                changed = connection.execute(
+                    f"UPDATE accounts SET {', '.join(assignments)}, updated_at = ? "
+                    "WHERE id = ? AND node_ip = ? AND client_id = ? AND user_id IS ? AND http_port IS ? "
+                    "AND logged_in = ? AND updated_at = ?",
+                    (*values.values(), now_ts(), int(account["id"]), account["node_ip"],
+                     account["client_id"], account["user_id"], account["http_port"],
+                     account["logged_in"], account["updated_at"])).rowcount
+            if not changed:
+                return None
+            if logged_in and account["http_port"] != command_port:
+                logger.info("已验证并更新微灵命令端口 account=%s node=%s client=%s port=%s",
+                            account["id"], account["node_ip"], account["client_id"], command_port)
+            if bool(account["logged_in"]) != bool(logged_in):
+                logger.info("账号登录状态变为 %s account=%s", "已登录" if logged_in else "未登录", account["id"])
         return logged_in
     except Exception as exc:
         logger.warning("检测登录状态失败，保留原状态 account=%s: %s", account["id"], exc)
@@ -504,46 +547,61 @@ def ensure_node(db: Database, ip: str) -> None:
     )
 
 
-def ensure_account(db: Database, ip: str, client_id: int, http_port: int | None = None) -> int:
-    """按来源 IP 和 Client ID 找到或创建账号；首次见到时向微灵查询账号信息。
+def ensure_account(db: Database, ip: str, client_id: int, http_port: int | None = None,
+                   *, reported_user_id: str = "") -> int:
+    """同一接入位置只进行一次验证，避免同时到达的回调重复查询。"""
+    with account_connection_lock(db, ip, client_id):
+        return _ensure_account(db, ip, client_id, http_port, reported_user_id)
 
-    账号以企微的稳定 ID 为准：同一个企微账号换了来源地址（例如回调地址从局域网 IP
-    改成 127.0.0.1）时，合并到已有的账号上，避免同一个客服出现两条记录。
-    """
+
+def _ensure_account(db: Database, ip: str, client_id: int, http_port: int | None,
+                    reported_user_id: str) -> int:
+    """验证回调接入位置，再按稳定账号 ID 同步当前 IP、Client 和命令端口。"""
     now = now_ts()
     db.execute(
         "INSERT OR IGNORE INTO accounts (node_ip, client_id, http_port, logged_in, created_at, updated_at) "
-        "VALUES (?, ?, ?, 1, ?, ?)",
+        "VALUES (?, ?, ?, 0, ?, ?)",
         (ip, client_id, http_port, now, now),
     )
     row = db.query_one(
-        "SELECT id, user_id, logged_in, http_port FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id),
-    )
+        "SELECT id, user_id, logged_in, http_port FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id))
     account_id = int(row["id"])
-    # 已有账号只使用已配置的命令端口，不接受回调携带的端口覆盖。
-    command_port = row["http_port"]
-    if not row["logged_in"]:
-        # 账号掉线后，微灵的回调又到了，说明这个账号已经重新登录
-        db.execute("UPDATE accounts SET logged_in = 1, updated_at = ? WHERE id = ?", (now, account_id))
-    if row["user_id"]:
+    # 普通消息最多每 30 秒重查一次；新地址、未登录或尚未确认身份时立即检查。
+    key = (str(db.path), ip, client_id, row["user_id"], row["http_port"])
+    checked_at = time.monotonic()
+    if row["user_id"] and row["logged_in"] and (not reported_user_id or reported_user_id == row["user_id"]):
+        with _callback_account_checks_lock:
+            previous = _callback_account_checks.get(key)
+            if previous is not None and checked_at - previous < LOGIN_CHECK_SECONDS:
+                return account_id
+    try:
+        expected = reported_user_id or row["user_id"] or ""
+        info, command_port = probe_account_connection(client_id, ip, row["http_port"], expected)
+    except WelingError as exc:
+        logger.warning("回调账号连接验证失败，保留原配置 node=%s client=%s account=%s: %s",
+                       ip, client_id, account_id, exc)
+        if reported_user_id and row["user_id"] and reported_user_id != row["user_id"]:
+            raise
         return account_id
-
-    info = probe_account(client_id, ip, command_port)
-    if not info:
+    if info is None:
+        if reported_user_id and row["user_id"] and reported_user_id != row["user_id"]:
+            raise WelingError("新登录账号尚未通过微灵验证，暂不归入旧账号")
         return account_id
-    return save_account_info(db, account_id, info, ip, client_id, command_port)
+    if reported_user_id and info["user_id"] != reported_user_id:
+        raise WelingError("回调账号与微灵当前 Client 的身份不符，等待重新确认")
+    if row["user_id"] and info["user_id"] != row["user_id"] and not reported_user_id:
+        raise WelingError("Client 身份已变化，需要回调账号信息验证后重新绑定")
+    verified_id = save_account_info(db, account_id, info, ip, client_id, command_port)
+    with _callback_account_checks_lock:
+        _callback_account_checks[(str(db.path), ip, client_id, info["user_id"], command_port)] = checked_at
+    return verified_id
 
 
 def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: str,
                       client_id: int, http_port: int | None = None) -> int:
-    """保存微灵查询到的账号资料，首次回调和后台重试共用同一套身份合并逻辑。"""
+    """保存已验证的身份及连接；同账号换位置时保留原有历史和设置。"""
     now = now_ts()
-    # 只合并到已经有同一个稳定 ID 的账号上。另一条记录如果也还没有稳定 ID，它是别的账号，不能动
-    existing = db.query_one("SELECT id FROM accounts WHERE user_id = ? AND id != ?", (info["user_id"], account_id))
-    keep_id = int(existing["id"]) if existing else account_id
-    # 合并临时账号、改写这条账号的稳定 ID 和接入地址，都在同一个事务里完成。
-    # 合并时要同时改会话和消息的账号，两个表先后改动的那一瞬间外键对不上，所以和升级数据库一样，
-    # 在事务开始前关掉外键检查，提交之前再检查一次
+    # 身份与目标账号都在写事务内重新确认，避免并发登记生成同一身份的重复记录。
     connection = db.connect()
     foreign_keys_on = connection.execute("PRAGMA foreign_keys").fetchone()[0]
     if foreign_keys_on:
@@ -551,18 +609,38 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
     connection.isolation_level = None
     try:
         connection.execute("BEGIN IMMEDIATE")
-        if keep_id != account_id:
-            merge_temporary_account(connection, account_id, keep_id)
+        source = connection.execute(
+            "SELECT user_id, node_ip, client_id FROM accounts WHERE id = ?", (account_id,)).fetchone()
+        if source is None or source["node_ip"] != ip or int(source["client_id"]) != int(client_id):
+            raise WelingError("账号接入位置已改变，丢弃本次过期查询结果")
+        existing = connection.execute(
+            "SELECT id FROM accounts WHERE user_id = ? AND id != ?", (info["user_id"], account_id)).fetchone()
+        if source["user_id"] and source["user_id"] != info["user_id"]:
+            # Client 被另一个账号接管时，旧账号只解除连接，不移动它的聊天和分组。
+            # 非正 Client 表示历史账号已无活动绑定，后台不会再向这个 Client 发查询。
+            connection.execute("UPDATE accounts SET client_id = -id, logged_in = 0, updated_at = ? WHERE id = ?",
+                               (now, account_id))
+            if existing:
+                keep_id = int(existing["id"])
+            else:
+                cursor = connection.execute(
+                    "INSERT INTO accounts (node_ip, client_id, user_id, logged_in, created_at, updated_at) "
+                    "VALUES (?, ?, ?, 0, ?, ?)", (ip, client_id, info["user_id"], now, now))
+                keep_id = cursor.lastrowid
+        else:
+            keep_id = int(existing["id"]) if existing else account_id
+            if keep_id != account_id:
+                merge_temporary_account(connection, account_id, keep_id)
         current = connection.execute(
             "SELECT username, corp_name FROM accounts WHERE id = ?", (keep_id,)
         ).fetchone()
         username = info["username"] or (current["username"] if current else "")
         corp_name = info["corp_name"] or (current["corp_name"] if current else "")
-        # 这个企微账号现在是从新的地址和 Client ID 发来回调的，改过来；回调到了说明它已经登录
+        # IP、Client、端口来自本次成功的身份探测，在同一事务中一起替换旧连接。
         connection.execute(
             "UPDATE accounts SET user_id = ?, username = ?, corp_name = ?, node_ip = ?, client_id = ?, "
-            "logged_in = 1, updated_at = ? WHERE id = ?",
-            (info["user_id"], username, corp_name, ip, client_id, now, keep_id),
+            "http_port = ?, logged_in = 1, updated_at = ? WHERE id = ?",
+            (info["user_id"], username, corp_name, ip, client_id, http_port or DEFAULT_WELING_PORT, now, keep_id),
         )
         problems = connection.execute("PRAGMA foreign_key_check").fetchall()
         if problems:

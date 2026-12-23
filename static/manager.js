@@ -120,7 +120,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       return `<tr>
         <td><div class="account-cell">${avatar(account)}<div><strong>${escapeHtml(accountName(account))}</strong><small>企微 ID ${escapeHtml(account.userId || "待补全")}</small></div></div></td>
         <td><div><strong style="font-weight:500">${escapeHtml(account.nodeIp)}</strong><div class="cell-dim">${account.loggedIn ? "在线" : "离线"}</div></div></td>
-        <td><span class="cell-muted">${account.clientId}</span></td>
+        <td><span class="cell-muted">${account.clientId > 0 ? account.clientId : "未绑定"}</span></td>
         <td>${badge(account)}</td>
         <td>${owner ? `<a class="cell-link" href="${escapeHtml(workspaceURL(owner.slug))}" target="_blank" rel="noopener">${escapeHtml(owner.name)}${icon("open")}</a>` : `<span class="badge">未分配</span>`}</td>
         <td><div class="row-actions"><button class="btn btn-sm" type="button" data-quick-inputs="${account.id}" title="这个账号自己的快捷输入">${icon("edit")}快捷输入<span class="btn-count" data-quick-count="${account.id}"></span></button>
@@ -139,7 +139,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       const disabled = owner && owner.id !== workspace.id;
       return `<label class="membership-option ${disabled ? "is-disabled" : ""}" title="${disabled ? `已属于「${escapeHtml(owner.name)}」` : ""}">
         <input type="checkbox" name="account" value="${account.id}" ${workspace.accountIds.includes(account.id) ? "checked" : ""} ${disabled ? "disabled" : ""}>
-        ${avatar(account)}<span class="membership-copy"><strong>${escapeHtml(accountName(account))}</strong><small>${escapeHtml(account.nodeIp)} · Client ${account.clientId}${disabled ? ` · 已属于「${escapeHtml(owner.name)}」` : ""}</small></span>${badge(account)}
+        ${avatar(account)}<span class="membership-copy"><strong>${escapeHtml(accountName(account))}</strong><small>${escapeHtml(account.nodeIp)} · Client ${account.clientId > 0 ? account.clientId : "未绑定"}${disabled ? ` · 已属于「${escapeHtml(owner.name)}」` : ""}</small></span>${badge(account)}
       </label>`;
     }).join("") || `<p class="cell-empty">还没有账号</p>`;
     $("membershipDialog").showModal();
@@ -153,7 +153,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     if (!state.workspaces.length) { toast("还没有分组，请先新建一个分组"); return; }
     assigningAccountId = accountId;
     const owner = ownerOf(accountId);
-    $("groupAssignNote").innerHTML = `正在调整：<strong>${escapeHtml(accountName(account))}</strong><small>${escapeHtml(account.nodeIp)} · Client ${account.clientId}</small>`;
+    $("groupAssignNote").innerHTML = `正在调整：<strong>${escapeHtml(accountName(account))}</strong><small>${escapeHtml(account.nodeIp)} · Client ${account.clientId > 0 ? account.clientId : "未绑定"}</small>`;
     $("groupAssignOptions").innerHTML = state.workspaces.map((workspace) => `
       <label class="membership-option"><input type="radio" name="group" value="${workspace.id}" ${owner && owner.id === workspace.id ? "checked" : ""}>
         <span class="membership-copy"><strong>${escapeHtml(workspace.name)}</strong><small>${workspace.accountIds.length} 个账号</small></span></label>`).join("")

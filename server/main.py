@@ -191,8 +191,10 @@ def store_callback(event, client_ip):
     if client_id is None:
         return PlainTextResponse("ok")
     # 回调中的 http_port/httpPort 属于企微内部服务，不能覆盖微灵命令接口配置。
+    data = event.get("data")
+    reported_user_id = str(data.get("account_wxid") or "").strip() if isinstance(data, dict) else ""
     wecom.ensure_node(db, client_ip)
-    account_id = wecom.ensure_account(db, client_ip, client_id)
+    account_id = wecom.ensure_account(db, client_ip, client_id, reported_user_id=reported_user_id)
 
     message = wecom.extract_message(event, client_ip)
     if message is None:

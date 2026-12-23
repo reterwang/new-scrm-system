@@ -744,6 +744,35 @@ $("accountRail").addEventListener("click", (event) => {
   // data- 属性取出来是文字，账号 ID 是数字，比较前先转成数字
   if (button && Number(button.dataset.account) !== state.accountId) openAccount(Number(button.dataset.account));
 });
+async function exportPrivateMessages() {
+  const account = currentAccount();
+  if (!account) { showToast("请先选择一个账号"); return; }
+  const button = $("exportPrivateButton");
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/accounts/${encodeURIComponent(account.id)}/private-messages/export?workspaceSlug=${encodeURIComponent(requestedSlug)}`);
+    if (!response.ok) {
+      let message = `导出失败（${response.status}）`;
+      try { message = (await response.json()).detail || message; } catch {}
+      throw new Error(message);
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `${account.name}-私聊记录.csv`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    showToast(`已导出「${account.name}」的全部私聊记录`);
+  } catch (error) {
+    showToast(error.message || "导出失败");
+  } finally {
+    button.disabled = false;
+  }
+}
+
+$("exportPrivateButton").addEventListener("click", exportPrivateMessages);
+
 $("conversationList").addEventListener("click", (event) => {
   const button = event.target.closest("[data-conversation]");
   if (!button) return;
@@ -753,6 +782,7 @@ $("conversationList").addEventListener("click", (event) => {
   restoreDraft();
   rerender();
 });
+
 document.querySelectorAll(".filter-pill").forEach((button) => button.addEventListener("click", () => {
   state.filter = button.dataset.filter;
   document.querySelectorAll(".filter-pill").forEach((item) => {
