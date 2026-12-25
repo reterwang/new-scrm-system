@@ -51,6 +51,7 @@ UI_REQUIRED = {
     "workbench": ("index.html", "app.js", "styles.css", "icons.svg"),
 }
 BACKEND_REQUIRED = ("server/__init__.py", "server/main.py", "server/runtime_paths.py", "server/schema.sql")
+BACKEND_ROOT_RESOURCES = ("silk_v3_decoder.exe",)
 _CONFIG_LOCK = threading.RLock()
 
 
@@ -112,8 +113,10 @@ def require_files(directory: Path, names) -> None:
         raise ValueError(f"目录 {directory} 缺少必需文件：{', '.join(missing)}")
 
 
-def validate_backend(directory: Path) -> None:
+def validate_backend(directory: Path, *, require_root_resources: bool = True) -> None:
     require_files(directory, BACKEND_REQUIRED)
+    if require_root_resources:
+        require_files(directory, BACKEND_ROOT_RESOURCES)
     for component in UI_REQUIRED:
         require_files(directory / "static", UI_REQUIRED[component])
     if not (directory / "excel").is_dir():
@@ -125,7 +128,8 @@ def validate_slot(slot: str, version: str | None = None) -> dict:
     found_version = validate_version(marker.get("version"))
     if marker.get("slot") != slot or (version is not None and found_version != validate_version(version)):
         raise ValueError(f"槽位 {SLOT_LABELS[slot]} 的 slot.json 与预期版本 {version or found_version} 不一致")
-    validate_backend(slot_path(slot))
+    # 历史槽位可能早于音视频功能，回退时不要求后来新增的资源。
+    validate_backend(slot_path(slot), require_root_resources=False)
     return marker
 
 
@@ -275,7 +279,7 @@ def stage_backend(args) -> int:
     source = Path(args.release_dir).resolve()
     target = slot_path(slot)
     archive = version_path(DEPLOY_DIR / "backend", version)
-    entries = ["server", "static", "excel"]
+    entries = ["server", "static", "excel", *BACKEND_ROOT_RESOURCES]
     if (source / "XiakeAgent.exe").is_file():
         if not (source / "_internal").is_dir():
             raise ValueError("EXE 发布包缺少 _internal 运行库")

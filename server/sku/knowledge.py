@@ -96,6 +96,10 @@ def _similarity(query: _Form, target: _Form) -> tuple[int, int, float] | None:
         return 0, 0, 1.0
     if query.base and query.base == target.base:
         return 1, 0, 1.0
+    # A bare model number needs the complete token; 1111 cannot recall iPhone 11.
+    numeric = bool(re.fullmatch(r"[0-9]+", query.full))
+    if numeric and query.full not in target.numbers:
+        return None
     left, right = query.lexical, target.lexical
     if not left or not right:
         return None
@@ -104,7 +108,7 @@ def _similarity(query: _Form, target: _Form) -> tuple[int, int, float] | None:
     # contain extra capacity/quantity tokens, so containment works both ways.
     literal = ((left in right and set(query.numbers).issubset(target.numbers))
                or (right in left and set(target.numbers).issubset(query.numbers)))
-    if literal and min(len(left), len(right)) >= 2:
+    if literal and (numeric or min(len(left), len(right)) >= 2):
         return 2, number_distance, min(len(left), len(right)) / max(len(left), len(right))
     shortest, longest = min(len(left), len(right)), max(len(left), len(right))
     threshold = 0.5 if shortest <= 3 else 0.6
@@ -121,10 +125,12 @@ def _similarity(query: _Form, target: _Form) -> tuple[int, int, float] | None:
 class ProductKnowledgeIndex:
     """Rank full-catalog model evidence without borrowing attributes across products.
 
-    ``model_queries`` are primary; ``source`` is a fallback search route.
+    ``model_queries`` are primary; ``source`` is a fallback search route unless
+    the interpreter explicitly supplied no model clues (attributes/brand only).
     Each query contributes its strongest matching tier: exact/base siblings,
     otherwise literal matches, otherwise fuzzy matches. Brand hints and variant
-    constraints only rank candidates. Attributes never participate in retrieval.
+    constraints rank candidates; brand-only requests use exact brand hints.
+    Attributes never participate in retrieval.
     """
 
     def __init__(self, products: tuple[Product, ...]):
@@ -153,8 +159,12 @@ class ProductKnowledgeIndex:
         primary = mention.get("model_queries", [])
         if not isinstance(primary, list):
             primary = []
+        source = _normalized(mention.get("source", ""))
+        if re.fullmatch(r"[0-9]+", source):
+            primary = [source]
         values = [(0, value) for value in primary]
-        values.append((1, mention.get("source", "")))
+        if primary or "model_queries" not in mention:
+            values.append((1, mention.get("source", "")))
         for origin, value in values:
             if not isinstance(value, str):
                 continue
@@ -174,7 +184,11 @@ class ProductKnowledgeIndex:
 
     def _rank(self, mention: dict) -> list[tuple[tuple, _Entry]]:
         queries = self._queries(mention)
+        numeric = bool(re.fullmatch(r"[0-9]+", _normalized(mention.get("source", ""))))
         hints = {_normalized(value) for value in mention.get("brand_hints", []) if isinstance(value, str)}
+        if not queries and hints:
+            return sorted([((0, 2, 0, 0, 0, -1, entry.product.key), entry)
+                           for entry in self._entries if entry.brand in hints], key=lambda item: item[0])
         constraints = tuple(_lexical(_normalized(value)) for value in mention.get("variant_constraints", [])
                             if isinstance(value, str) and _lexical(_normalized(value)))
         selected = {}
@@ -199,7 +213,7 @@ class ProductKnowledgeIndex:
             best_tier = min(score[0] for score, _ in matches)
             # Full and metadata-only matches form one family. Literal variant
             # siblings stay together when there is no exact/base family.
-            tier_limit = max(1, best_tier)
+            tier_limit = 2 if numeric else max(1, best_tier)
             best_numbers = min(score[1] for score, _ in matches if score[0] <= tier_limit)
             for score, entry in matches:
                 if score[0] > tier_limit or (best_tier == 3 and score[1] != best_numbers):

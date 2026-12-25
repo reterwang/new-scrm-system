@@ -5,23 +5,28 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import os
 import re
 import socket
+import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
 import urllib.request
+import wave
 from pathlib import Path
 from typing import Any
 
 from .conversation_identity import (
-    ensure_conversation, find_conversation, peer_of as private_peer_of, private_peer_ids, private_sender_name,
+    canonical_conversation_type, ensure_conversation, find_conversation, peer_of as private_peer_of, private_peer_ids, private_sender_name,
     valid_peer_name, wecom_id_of_message,
 )
 from .db import Database, now_ts
-from .runtime_paths import MEDIA_DIR, active_task, active_work
+from .runtime_paths import CODE_DIR, MEDIA_DIR, active_task, active_work
 
 logger = logging.getLogger("qimu.wecom")
 
@@ -55,9 +60,13 @@ GROUP_MEMBERS_COMMAND = 11040
 GROUP_LIST_COMMAND = 11038
 # 在群里发文字并 @ 成员
 SEND_AT_COMMAND = 11069
-# 客户发来图片时的事件类型
+# 客户发来图片/视频/语音时的事件类型
 EVENT_IMAGE = 11042
+EVENT_VIDEO = 11043
+EVENT_VOICE = 11044
 IMAGE_CONTENT_TYPES = {14, 101, 123}
+VIDEO_CONTENT_TYPES = {23, 103}
+VOICE_CONTENT_TYPES = {16}
 
 
 def parse_event(raw: bytes) -> dict[str, Any] | None:
@@ -102,10 +111,51 @@ def client_id_of(event: dict[str, Any]) -> int | None:
     return None
 
 
-def is_system_event(event: dict[str, Any]) -> bool:
-    """判断一条回调是不是系统消息：已读上报、会话状态提醒、联系人验证通过通知等。
+def _add_notice_data(event: dict[str, Any]) -> dict[str, Any] | None:
+    """与独立新好友流程共用完整通知识别，不把提到通知的普通文字算进来。"""
+    data = event.get("data")
+    if str(event.get("type", event.get("event_type"))) != "11041" or not isinstance(data, dict):
+        return None
+    from .new_friend_flow import is_add_notice
+    return data if is_add_notice(data.get("content") or data.get("text_content")) else None
 
-    系统消息只用来登记账号，不进入聊天记录，也不触发 AI 建议。
+
+def extract_new_friend_notice(event: dict[str, Any], client_ip: str) -> dict[str, Any] | None:
+    """单独提取私聊添加通知；不依赖功能开关、sender 或 is_self。"""
+    data = _add_notice_data(event)
+    if data is None:
+        return None
+    actual = str(data.get("conversation_id") or data.get("room_conversation_id") or "").strip()
+    if not actual.startswith("S:") or canonical_conversation_type(data.get("conversation_type"), actual) != "private":
+        return None
+    content = str(data.get("content") or data.get("text_content") or "").strip()
+    message_id = data.get("server_id") or data.get("local_id")
+    time_fields = ("send_time", "timestamp", "time", "createTime", "create_time")
+    if not message_id:
+        # 回调可能没有消息 ID。只用通知本身的稳定字段，不使用接收时间或 Client 接入位置。
+        # 保留原始时间精度；两个不同时间的通知不能因为正文相同就合并。
+        times = [{key: source[key] for key in time_fields if source.get(key) is not None}
+                 for source in (data, event)]
+        identity = json.dumps([actual, content, times], ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        message_id = "new-friend-notice-" + hashlib.sha256(identity.encode("utf-8")).hexdigest()
+    send_time = normalize_time(next((data[key] for key in time_fields if data.get(key)), None))
+    if send_time is None:
+        send_time = normalize_time(next((event[key] for key in time_fields if event.get(key)), None))
+    return {
+        "message_id": str(message_id), "conversation_id": actual,
+        "client_id": client_id_of(event) or 1, "conversation_type": "private",
+        "sender_id": str(data.get("sender") or ""), "sender_name": "",
+        "receiver_id": str(data.get("receiver") or ""), "content": content,
+        "content_type": None, "message_type": "new_friend_notice", "event_type": 11041,
+        "direction": "system", "send_time": send_time,
+        "raw_json": json.dumps(event, ensure_ascii=False), "client_ip": client_ip,
+    }
+
+
+def is_system_event(event: dict[str, Any]) -> bool:
+    """判断已读上报、会话状态提醒、联系人验证通过等系统事件。
+
+    添加好友通知单独保存为系统提示，其余系统事件只用来登记账号。
     """
     data = event.get("data")
     if not isinstance(data, dict):
@@ -114,6 +164,14 @@ def is_system_event(event: dict[str, Any]) -> bool:
     content = str(data.get("content") or data.get("text_content") or "").strip()
     if event_type == EVENT_READ_RECEIPT:
         return True
+    notice_data = _add_notice_data(event)
+    if notice_data is not None:
+        actual = str(data.get("conversation_id") or data.get("room_conversation_id") or "").strip()
+        if actual.startswith("R:"):
+            # 群里说出同样的完整文字仍然是普通聊天，不因系统类型字段被二次过滤。
+            return False
+        if actual.startswith("S:") and canonical_conversation_type(data.get("conversation_type"), actual) == "private":
+            return True
     if data.get("message_type") == "text_control":
         return True
     # 企微自动发出的会话状态提醒，content_type 为 1011
@@ -154,11 +212,15 @@ def extract_message(event: dict[str, Any], client_ip: str) -> dict[str, Any] | N
     is_self = data.get("is_self")
     direction = "out" if is_self is True else "in"
 
-    # 图片：微灵发来时是 11042 事件，data 里有下载图片用的 cdn 描述
     content_type = data.get("content_type")
-    is_image = event_type == EVENT_IMAGE or content_type in IMAGE_CONTENT_TYPES
-    if is_image and not message_type:
-        message_type = "image"
+    try:
+        content_type = int(content_type) if content_type is not None else None
+    except (TypeError, ValueError):
+        content_type = None
+    media_kind = message_media_kind(content_type, event_type)
+    if media_kind and not message_type:
+        message_type = media_kind
+    media = media_payload(data, media_kind) if media_kind else None
 
     return {
         "message_id": str(message_id) if message_id else None,
@@ -168,9 +230,11 @@ def extract_message(event: dict[str, Any], client_ip: str) -> dict[str, Any] | N
         "sender_name": str(data.get("sender_name") or data.get("sender_nick") or ""),
         "receiver_id": str(data.get("receiver") or ""),
         "content": content if isinstance(content, str) else "",
-        "content_type": content_type if isinstance(content_type, int) else None,
+        "content_type": content_type,
         "message_type": str(message_type or ""),
-        "image": {"cdn_type": data.get("cdn_type"), "cdn": first_cdn(data)} if is_image else None,
+        "image": media if media_kind == "image" else None,
+        "audio": media if media_kind == "voice" else None,
+        "video": media if media_kind == "video" else None,
         # 群聊消息里 @ 的成员 ID。微灵的 at_list 里每一项是 {user_id, nickname}，这里只取 user_id
         "mentions": [str(item.get("user_id") or "") for item in data.get("at_list")
                      if isinstance(item, dict) and item.get("user_id")] if isinstance(data.get("at_list"), list) else None,
@@ -186,16 +250,41 @@ def extract_message(event: dict[str, Any], client_ip: str) -> dict[str, Any] | N
     }
 
 
-def first_cdn(data: dict[str, Any]) -> dict | None:
-    """图片消息的下载信息可能在 data.cdn，也可能在 data.image_list[0].cdn。"""
+def message_media_kind(content_type: Any, event_type: Any = None) -> str:
+    try:
+        event_type = int(event_type) if event_type is not None else None
+    except (TypeError, ValueError):
+        event_type = None
+    try:
+        content_type = int(content_type) if content_type is not None else None
+    except (TypeError, ValueError):
+        content_type = None
+    if event_type == EVENT_VIDEO or content_type in VIDEO_CONTENT_TYPES:
+        return "video"
+    if event_type == EVENT_VOICE or content_type in VOICE_CONTENT_TYPES:
+        return "voice"
+    if event_type == EVENT_IMAGE or content_type in IMAGE_CONTENT_TYPES:
+        return "image"
+    return ""
+
+
+def media_payload(data: dict[str, Any], media_kind: str) -> dict[str, Any] | None:
+    """取出企微媒体的 CDN 描述；语音使用 c2c_cdn，图像/视频优先使用 cdn。"""
+    if media_kind == "voice" and isinstance(data.get("c2c_cdn"), dict):
+        return {"cdn_type": 2, "cdn": data["c2c_cdn"]}
     if isinstance(data.get("cdn"), dict):
-        return data["cdn"]
-    images = data.get("image_list")
-    if isinstance(images, list):
-        for image in images:
-            if isinstance(image, dict) and isinstance(image.get("cdn"), dict):
-                return image["cdn"]
+        return {"cdn_type": data.get("cdn_type"), "cdn": data["cdn"]}
+    items = data.get("image_list")
+    if isinstance(items, list):
+        for item in items:
+            if isinstance(item, dict) and isinstance(item.get("cdn"), dict):
+                return {"cdn_type": item.get("cdn_type") or data.get("cdn_type"), "cdn": item["cdn"]}
     return None
+
+
+def first_cdn(data: dict[str, Any]) -> dict | None:
+    payload = media_payload(data, "image")
+    return payload["cdn"] if payload else None
 
 
 def probe_account(client_id: int, node_ip: str = "127.0.0.1", http_port: int | None = None,
@@ -262,7 +351,7 @@ def check_login_status(db: Database) -> dict[str, int]:
 
     收到回调会把账号标成已登录，但微灵断开、企微退出后不会有任何通知，
     所以定时向每台电脑上的微灵查询一次。明确查不到账号、或查到的不是登记的企微 ID
-    （这个 Client 换成别的企微账号登录了），才算未登录。超时或接口错误保留原状态。
+    （这个 Client 换成别的企微账号登录了），都算未登录。超时或接口错误同样标为未登录。
     """
     result = {1: 0, 0: 0}
     with active_work() as admitted:
@@ -280,20 +369,25 @@ def check_login_status(db: Database) -> dict[str, int]:
 
 @active_task
 def check_account_login(db: Database, account) -> int | None:
-    """每轮重新验证账号与命令端口，查询失败不改变已有登录状态。"""
+    """重新验证账号与命令端口；请求失败标为未登录，迟到结果不覆盖新状态。"""
     try:
         account = db.query_one("SELECT * FROM accounts WHERE id = ?", (int(account["id"]),))
         if account is None or int(account["client_id"]) <= 0:
             return None
         expected = (account["user_id"] or "").strip()
-        info, command_port = probe_account_connection(
-            int(account["client_id"]), account["node_ip"], account["http_port"], expected)
+        try:
+            info, command_port = probe_account_connection(
+                int(account["client_id"]), account["node_ip"], account["http_port"], expected)
+        except WelingError as exc:
+            logger.warning("微灵登录检测请求失败，标记未登录 account=%s: %s", account["id"], exc)
+            info, command_port = None, account["http_port"]
         if info and not expected:
             save_account_info(db, int(account["id"]), info, account["node_ip"], account["client_id"], command_port)
-            return 1
-        logged_in = 1 if info and info["user_id"] == expected else 0
-        values = {"logged_in": logged_in}
-        if logged_in:
+            return int(db.query_one("SELECT logged_in FROM accounts WHERE id = ?", (account["id"],))[0])
+        verified = bool(info and info["user_id"] == expected)
+        logged_in = int(verified)
+        values = {"logged_in": logged_in, "login_status_override": None, "login_status_marked_at": None}
+        if verified:
             values["http_port"] = command_port
             values.update({
                 key: info[key] for key in ("username", "corp_name")
@@ -306,14 +400,21 @@ def check_account_login(db: Database, account) -> int | None:
                     assignments.append(f"{key} = CASE WHEN TRIM(COALESCE({key}, '')) = '' THEN ? ELSE {key} END")
                 else:
                     assignments.append(f"{key} = ?")
+            from .account_status_notifications import observe_statuses
             with db.transaction() as connection:
+                observed_at = now_ts()
+                observe_statuses(connection, observed_at, [int(account["id"])])
                 changed = connection.execute(
                     f"UPDATE accounts SET {', '.join(assignments)}, updated_at = ? "
                     "WHERE id = ? AND node_ip = ? AND client_id = ? AND user_id IS ? AND http_port IS ? "
-                    "AND logged_in = ? AND updated_at = ?",
+                    "AND logged_in = ? AND updated_at = ? AND login_status_override IS ? "
+                    "AND login_status_marked_at IS ? AND last_message_received_at IS ?",
                     (*values.values(), now_ts(), int(account["id"]), account["node_ip"],
                      account["client_id"], account["user_id"], account["http_port"],
-                     account["logged_in"], account["updated_at"])).rowcount
+                     account["logged_in"], account["updated_at"], account["login_status_override"],
+                     account["login_status_marked_at"], account["last_message_received_at"])).rowcount
+                if changed:
+                    observe_statuses(connection, observed_at, [int(account["id"])])
             if not changed:
                 return None
             if logged_in and account["http_port"] != command_port:
@@ -325,6 +426,18 @@ def check_account_login(db: Database, account) -> int | None:
     except Exception as exc:
         logger.warning("检测登录状态失败，保留原状态 account=%s: %s", account["id"], exc)
         return None
+
+
+def record_message_received(db: Database, account_id: int) -> None:
+    """真实聊天回调证明消息通道可用；即使消息被去重，也恢复登录并更新时间。"""
+    now = now_ts()
+    from .account_status_notifications import observe_statuses
+    with db.transaction() as connection:
+        observe_statuses(connection, now, [account_id])
+        connection.execute(
+            "UPDATE accounts SET logged_in = 1, login_status_override = NULL, login_status_marked_at = NULL, "
+            "last_message_received_at = ?, updated_at = ? WHERE id = ?", (now, now, account_id))
+        observe_statuses(connection, now, [account_id])
 
 
 def start_login_checks(db: Database) -> None:
@@ -358,21 +471,69 @@ def lookup_user(node_ip: str, client_id: int, user_id: str, *, http_port: int | 
     return {
         "user_id": str(info["user_id"]).strip(),
         "name": f"{name}@{corp}" if name and corp and not remark else (name or user_id),
+        "nickname": _user_nickname(info, user_id),
     }
+
+
+def _user_nickname(info: dict, user_id: str, self_id: str = "", self_name: str = "") -> str:
+    """只取企微原始昵称，不把备注、展示名或 ID 当作昵称。"""
+    if str(info.get("user_id") or "") != user_id:
+        return ""
+    for key in ("username", "nickname"):
+        value = info.get(key)
+        if isinstance(value, str):
+            name = valid_peer_name(value, user_id, self_id, self_name)
+            if name:
+                return name
+    return ""
+
+
+def lookup_user_nickname(node_ip: str, client_id: int, user_id: str, *, http_port: int | None = None,
+                         self_id: str = "", self_name: str = "") -> str:
+    """严格查询原始昵称；空昵称返回空串，查询失败或对方身份不符则抛错。"""
+    result = exec_command(node_ip, client_id, LOOKUP_USER_COMMAND, {"user_id": user_id},
+                          http_port=http_port, timeout=4.0, get_data=True)
+    info = result.get("data") if isinstance(result, dict) else None
+    if (not isinstance(info, dict) or str(info.get("user_id") or "") != user_id
+            or info.get("error_code") not in (None, "", 0, "0")):
+        raise WelingError("微灵联系人查询结果无效或用户身份不符")
+    return _user_nickname(info, user_id, self_id, self_name)
+
+
+def read_peer_nickname(account: dict, peer_id: str) -> str:
+    """在会话所属账号的当前接入位置核对身份，再读取客户原始昵称。"""
+    own_id = str(account.get("user_id") or "").strip()
+    node_ip = str(account.get("node_ip") or "").strip()
+    try:
+        client_id = int(account.get("client_id") or 0)
+    except (TypeError, ValueError):
+        raise WelingError("客户昵称查询缺少有效的企微账号") from None
+    if not own_id or own_id == peer_id or not node_ip or client_id <= 0:
+        raise WelingError("客户昵称查询缺少有效的企微账号")
+    result = exec_command(node_ip, client_id, PROBE_COMMAND, {}, http_port=account.get("http_port"),
+                          timeout=4.0, get_data=True)
+    info = result.get("data") if isinstance(result, dict) else None
+    if (not isinstance(info, dict) or str(info.get("user_id") or info.get("userId") or "").strip() != own_id
+            or info.get("error_code") not in (None, "", 0, "0")):
+        raise WelingError("客户昵称查询时当前企微账号身份不符")
+    own_name = str(info.get("username") or info.get("nickname") or info.get("name") or "").strip()
+    name = lookup_user_nickname(node_ip, client_id, peer_id, http_port=account.get("http_port"),
+                                self_id=own_id, self_name=own_name)
+    return valid_peer_name(name, peer_id, own_id, account.get("username") or "")
 
 
 class WelingError(Exception):
     """微灵返回了失败结果，或者无法连接。"""
 
 
-def exec_command(node_ip: str, client_id: int, command: int, data: dict, *, http_port: int | None = None,
+def exec_command(node_ip: str, client_id: int, command: int, data: Any, *, http_port: int | None = None,
                  timeout: float = 10.0, raw: bool = False, get_data: bool = False):
     """调用某个节点上微灵的命令。
 
     get_data 为 True 时要求微灵返回查询结果（不带这个参数时微灵只回复“指令已发送”）；
     raw 为 True 时返回原始字节，用于下载图片。
     """
-    if int(command) in (11029, 11030, SEND_AT_COMMAND):
+    if int(command) in (11029, 11030, 11058, SEND_AT_COMMAND):
         result = exec_send_command(node_ip, client_id, command, data, http_port=http_port,
                                    timeout=timeout, raw=raw, get_data=get_data)
         if result is None:
@@ -383,14 +544,14 @@ def exec_command(node_ip: str, client_id: int, command: int, data: dict, *, http
 
 
 @active_task
-def exec_send_command(node_ip: str, client_id: int, command: int, data: dict, *, http_port: int | None = None,
+def exec_send_command(node_ip: str, client_id: int, command: int, data: Any, *, http_port: int | None = None,
                       timeout: float = 10.0, raw: bool = False, get_data: bool = False):
     """活动检查与真正的 HTTP 发送共用处理权，localhost 发送也不能绕过。"""
     return _exec_command(node_ip, client_id, command, data, http_port=http_port,
                          timeout=timeout, raw=raw, get_data=get_data)
 
 
-def _exec_command(node_ip: str, client_id: int, command: int, data: dict, *, http_port: int | None = None,
+def _exec_command(node_ip: str, client_id: int, command: int, data: Any, *, http_port: int | None = None,
                   timeout: float = 10.0, raw: bool = False, get_data: bool = False):
     # 微灵和后端在同一台电脑时走本机；其他电脑走它的局域网 IP
     host = "127.0.0.1" if node_ip in LOCAL_IPS else node_ip
@@ -538,6 +699,138 @@ def sniff_image_type(body: bytes) -> tuple[str, str]:
     raise WelingError("不是可识别的图片（支持 JPG、PNG、GIF、WebP）")
 
 
+def sniff_media_type(body: bytes, media_kind: str) -> tuple[str, str]:
+    """按文件头识别语音或视频格式，拒绝微灵返回的错误文本。"""
+    if not body:
+        raise WelingError(f"微灵返回了空的{media_kind}文件")
+    if body[:1] in (b"{", b"["):
+        raise WelingError(f"微灵下载{media_kind}失败：{body[:200].decode('utf-8', errors='replace')}")
+    if body.startswith(b"#!SILK_V3") or body.startswith(b"\x02#!SILK_V3"):
+        return ".silk", "audio/silk"
+    if body.startswith(b"#!AMR"):
+        return ".amr", "audio/amr"
+    if body.startswith(b"OggS"):
+        return (".ogv", "video/ogg") if media_kind == "video" else (".ogg", "audio/ogg")
+    if body.startswith(b"\x1a\x45\xdf\xa3"):
+        return (".webm", "video/webm") if media_kind == "video" else (".webm", "audio/webm")
+    if body.startswith(b"RIFF") and body[8:12] == b"WAVE":
+        return ".wav", "audio/wav"
+    if body.startswith(b"ID3") or (len(body) >= 2 and body[0] == 0xFF and body[1] & 0xE0 == 0xE0):
+        return ".mp3", "audio/mpeg"
+    if len(body) >= 12 and body[4:8] == b"ftyp":
+        return (".mp4", "video/mp4") if media_kind == "video" else (".m4a", "audio/mp4")
+    if body.startswith(b"RIFF") and body[8:12] == b"AVI ":
+        return ".avi", "video/x-msvideo"
+    raise WelingError(f"微灵返回的{media_kind}格式无法识别")
+
+
+def decode_silk(body: bytes) -> tuple[bytes, str, str]:
+    """解码随发布包提供的 SILK 音频；没有解码器时保留原始文件。"""
+    decoder = CODE_DIR / "silk_v3_decoder.exe"
+    if not decoder.is_file():
+        logger.warning("SILK 解码器不存在，保留原音频：%s", decoder)
+        return body, ".silk", "audio/silk"
+    with tempfile.TemporaryDirectory(prefix="qimu-silk-") as temp_name:
+        source = Path(temp_name) / "voice.silk"
+        target = Path(temp_name) / "voice.pcm"
+        source.write_bytes(body)
+        flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
+        try:
+            result = subprocess.run(
+                [str(decoder), str(source), str(target), "-Fs_API", "24000", "-quiet"],
+                stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=20, check=False, creationflags=flags,
+            )
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("SILK 解码失败，保留原音频：%s", type(exc).__name__)
+            return body, ".silk", "audio/silk"
+        if result.returncode != 0 or not target.is_file():
+            logger.warning("SILK 解码失败，保留原音频 returncode=%s", result.returncode)
+            return body, ".silk", "audio/silk"
+        output = Path(temp_name) / "voice.wav"
+        with wave.open(str(output), "wb") as wav:
+            wav.setnchannels(1)
+            wav.setsampwidth(2)
+            wav.setframerate(24000)
+            wav.writeframes(target.read_bytes())
+        return output.read_bytes(), ".wav", "audio/wav"
+
+
+@active_task
+def convert_saved_silk_audio(db: Database) -> int:
+    """把本机已保存的 SILK 语音补转为浏览器可播放的 WAV，并同步消息版本。"""
+    rows = db.query_all(
+        "SELECT id, conversation_id, audio_file FROM messages "
+        "WHERE message_type = 'voice' AND audio_file IS NOT NULL AND audio_file LIKE '%.silk'"
+    )
+    converted = 0
+    for row in rows:
+        source = MEDIA_DIR / Path(row["audio_file"]).name
+        if not source.is_file():
+            continue
+        body, extension, _ = decode_silk(source.read_bytes())
+        if extension != ".wav":
+            continue
+        destination = source.with_suffix(".wav")
+        temporary = destination.with_suffix(".wav.tmp")
+        temporary.write_bytes(body)
+        os.replace(temporary, destination)
+        with db.connection() as connection:
+            cursor = connection.execute(
+                "UPDATE messages SET audio_file = ? WHERE id = ? AND audio_file = ?",
+                (destination.name, row["id"], row["audio_file"]),
+            )
+            if cursor.rowcount:
+                connection.execute(
+                    "UPDATE conversations SET updated_at = ?, "
+                    "message_version = COALESCE(message_version, 0) + 1 WHERE conversation_id = ?",
+                    (now_ts(), row["conversation_id"]),
+                )
+                converted += 1
+    if rows:
+        logger.info("SILK 语音转换完成 converted=%s total=%s", converted, len(rows))
+    return converted
+
+
+def download_remote_media(node_ip: str, client_id: int, media: dict[str, Any], media_kind: str,
+                          http_port: int | None = None) -> tuple[bytes, str, str]:
+    """按微灵 CDN 类型下载语音或视频，返回字节、扩展名和 MIME。"""
+    cdn = media.get("cdn") if isinstance(media.get("cdn"), dict) else {}
+    try:
+        cdn_type = int(media.get("cdn_type") or 0)
+    except (TypeError, ValueError):
+        cdn_type = 0
+    if cdn_type == 1:
+        url = str(cdn.get("url") or "").strip()
+        if not url:
+            raise WelingError(f"{media_kind} CDN 中没有 url")
+        command, data = 11171, {
+            "url": url,
+            "auth_key": str(cdn.get("auth_key") or ""),
+            "aes_key": str(cdn.get("aes_key") or ""),
+            "size": int(cdn.get("size") or 0),
+            "download_type": 2 if media_kind == "video" else 3,
+            "save_path": "",
+        }
+    elif cdn_type == 2:
+        file_id = str(cdn.get("file_id") or "").strip()
+        if not file_id:
+            raise WelingError(f"{media_kind} CDN 中没有 file_id")
+        command, data = 11170, {
+            "aes_key": str(cdn.get("aes_key") or ""),
+            "file_id": file_id,
+            "file_size": int(cdn.get("size") or cdn.get("file_size") or 0),
+            "file_type": 4 if media_kind == "video" else 5,
+            "save_path": "",
+        }
+    else:
+        raise WelingError(f"不支持的{media_kind} CDN 类型：{cdn_type}")
+    body = exec_command(node_ip, client_id, command, data, http_port=http_port, timeout=30.0, raw=True)
+    extension, content_type = sniff_media_type(body, media_kind)
+    if media_kind == "voice" and content_type == "audio/silk":
+        body, extension, content_type = decode_silk(body)
+    return body, extension, content_type
+
+
 def ensure_node(db: Database, ip: str) -> None:
     now = now_ts()
     db.execute(
@@ -600,6 +893,7 @@ def _ensure_account(db: Database, ip: str, client_id: int, http_port: int | None
 def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: str,
                       client_id: int, http_port: int | None = None) -> int:
     """保存已验证的身份及连接；同账号换位置时保留原有历史和设置。"""
+    from .account_status_notifications import observe_statuses
     now = now_ts()
     # 身份与目标账号都在写事务内重新确认，避免并发登记生成同一身份的重复记录。
     connection = db.connect()
@@ -613,13 +907,15 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
             "SELECT user_id, node_ip, client_id FROM accounts WHERE id = ?", (account_id,)).fetchone()
         if source is None or source["node_ip"] != ip or int(source["client_id"]) != int(client_id):
             raise WelingError("账号接入位置已改变，丢弃本次过期查询结果")
+        observe_statuses(connection, now, [account_id])
         existing = connection.execute(
             "SELECT id FROM accounts WHERE user_id = ? AND id != ?", (info["user_id"], account_id)).fetchone()
         if source["user_id"] and source["user_id"] != info["user_id"]:
             # Client 被另一个账号接管时，旧账号只解除连接，不移动它的聊天和分组。
             # 非正 Client 表示历史账号已无活动绑定，后台不会再向这个 Client 发查询。
-            connection.execute("UPDATE accounts SET client_id = -id, logged_in = 0, updated_at = ? WHERE id = ?",
-                               (now, account_id))
+            connection.execute(
+                "UPDATE accounts SET client_id = -id, logged_in = 0, login_status_override = NULL, "
+                "login_status_marked_at = NULL, updated_at = ? WHERE id = ?", (now, account_id))
             if existing:
                 keep_id = int(existing["id"])
             else:
@@ -636,12 +932,14 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
         ).fetchone()
         username = info["username"] or (current["username"] if current else "")
         corp_name = info["corp_name"] or (current["corp_name"] if current else "")
-        # IP、Client、端口来自本次成功的身份探测，在同一事务中一起替换旧连接。
+        observe_statuses(connection, now, [keep_id])
         connection.execute(
             "UPDATE accounts SET user_id = ?, username = ?, corp_name = ?, node_ip = ?, client_id = ?, "
-            "http_port = ?, logged_in = 1, updated_at = ? WHERE id = ?",
+            "http_port = ?, logged_in = 1, login_status_override = NULL, login_status_marked_at = NULL, "
+            "updated_at = ? WHERE id = ?",
             (info["user_id"], username, corp_name, ip, client_id, http_port or DEFAULT_WELING_PORT, now, keep_id),
         )
+        observe_statuses(connection, now, [keep_id, account_id])
         problems = connection.execute("PRAGMA foreign_key_check").fetchall()
         if problems:
             raise RuntimeError(f"合并账号后外键检查未通过，共 {len(problems)} 处")
@@ -676,6 +974,12 @@ def merge_temporary_account(connection, temporary_id: int, keep_id: int) -> None
     合并后，两边都有记录的会话按实际的消息重新计算最后一条消息，版本号加一，让工作台重新读取。
     """
     temporary_ref, keep_ref = str(temporary_id), str(keep_id)
+    connection.execute(
+        "UPDATE accounts SET last_message_received_at = NULLIF(MAX(COALESCE(last_message_received_at, 0), "
+        "COALESCE((SELECT last_message_received_at FROM accounts WHERE id = ?), 0)), 0), "
+        "avatar_alias = COALESCE(NULLIF(avatar_alias, ''), "
+        "(SELECT avatar_alias FROM accounts WHERE id = ?)) WHERE id = ?",
+        (temporary_id, temporary_id, keep_id))
 
     def move_references(source: str, target: str) -> None:
         """把各种批次记录从一条会话改指向另一条。
@@ -814,21 +1118,26 @@ def merge_temporary_account(connection, temporary_id: int, keep_id: int) -> None
         "SELECT ?, workspace_id, created_at FROM workspace_accounts WHERE account_id = ?",
         (keep_id, temporary_id))
     connection.execute("DELETE FROM workspace_accounts WHERE account_id = ?", (temporary_id,))
-    # 分组设置里「这个账号对应的人」：只在已有账号最终所属的分组里转移过去。
-    # 临时账号原来所在的分组如果已有账号并不属于，那里为临时账号指定的人随之取消（和账号被移出分组一样）
+    # 分组设置里按账号选择的人员，只转移到已有账号最终所属的分组。
     keep_workspace = connection.execute(
         "SELECT workspace_id FROM workspace_accounts WHERE account_id = ?", (keep_id,)).fetchone()
     for workspace in connection.execute("SELECT id, settings FROM workspaces WHERE settings IS NOT NULL").fetchall():
         settings = json.loads(workspace["settings"] or "{}")
-        owners = settings.get("notifyOwners")
-        if not isinstance(owners, dict) or str(temporary_id) not in owners:
-            continue
-        owner = owners.pop(str(temporary_id))
-        if keep_workspace and int(keep_workspace["workspace_id"]) == int(workspace["id"]):
-            owners.setdefault(str(keep_id), owner)
-        settings["notifyOwners"] = owners
-        connection.execute("UPDATE workspaces SET settings = ? WHERE id = ?",
-                           (json.dumps(settings, ensure_ascii=False), workspace["id"]))
+        changed = False
+        for key in ("notifyOwners", "newFriendMembers"):
+            values = settings.get(key)
+            if not isinstance(values, dict) or str(temporary_id) not in values:
+                continue
+            selected = values.pop(str(temporary_id))
+            if keep_workspace and int(keep_workspace["workspace_id"]) == int(workspace["id"]):
+                values.setdefault(str(keep_id), selected)
+            settings[key] = values
+            changed = True
+        if changed:
+            connection.execute("UPDATE workspaces SET settings = ? WHERE id = ?",
+                               (json.dumps(settings, ensure_ascii=False), workspace["id"]))
+    connection.execute("UPDATE account_status_alerts SET account_id = ? WHERE account_id = ?", (keep_id, temporary_id))
+    connection.execute("DELETE FROM account_status_state WHERE account_id = ?", (temporary_id,))
     connection.execute("DELETE FROM accounts WHERE id = ?", (temporary_id,))
     if merged:
         logger.info("合并临时账号 %s 到账号 %s：%s 个会话两边都有记录，消息已并入", temporary_id, keep_id, len(merged))
@@ -980,6 +1289,38 @@ def backfill_group_names(db: Database) -> None:
         resolve_group_name(db, {"conversation_id": conversation["conversation_id"]}, account_id, account["node_ip"])
 
 
+def store_new_friend_notice(db: Database, notice: dict[str, Any], account_id: int) -> bool:
+    """幂等保存系统提示，复用调用方事务；不登记普通消息功能或推导客户身份。"""
+    actual = str(notice["conversation_id"])
+    account_ref = str(account_id)
+    now = now_ts()
+    with db.transaction() as connection:
+        if connection.execute(
+                "SELECT 1 FROM messages WHERE account_id = ? AND message_id = ?",
+                (account_ref, notice["message_id"])).fetchone():
+            return False
+        conversation = ensure_conversation(
+            connection, account_ref, actual, client_id=notice["client_id"], conversation_type="private")
+        conversation_id = conversation["conversation_id"]
+        cursor = connection.execute(
+            "INSERT INTO messages (message_id, conversation_id, account_id, client_id, conversation_type, "
+            "sender_id, sender_name, receiver_id, content, content_type, message_type, event_type, direction, "
+            "send_time, received_at, raw_json, created_at) "
+            "VALUES (?, ?, ?, ?, 'private', ?, '', ?, ?, ?, 'new_friend_notice', 11041, 'system', ?, ?, ?, ?)",
+            (notice["message_id"], conversation_id, account_ref, notice["client_id"], notice["sender_id"],
+             notice["receiver_id"], notice["content"], notice["content_type"], notice["send_time"] or now,
+             now, notice["raw_json"], now))
+        connection.execute(
+            "UPDATE conversations SET last_message = ?, last_message_at = ?, updated_at = ?, "
+            "message_version = COALESCE(message_version, 0) + 1 WHERE conversation_id = ?",
+            (notice["content"][:200], now, now, conversation_id))
+    notice["account_id"] = account_id
+    notice["wecom_conversation_id"] = actual
+    notice["conversation_id"] = conversation_id
+    notice["message_row_id"] = cursor.lastrowid
+    return True
+
+
 def store_message(db: Database, message: dict[str, Any], account_id: int, node_ip: str) -> bool:
     """写入会话和消息。返回 False 表示这条消息之前已经存过。
 
@@ -1019,25 +1360,31 @@ def store_message(db: Database, message: dict[str, Any], account_id: int, node_i
     if message["direction"] == "out" and message.get("message_id") and not str(message["message_id"]).startswith("out-"):
         sent_at = message["send_time"] or now
         echo = db.query_one(
-            "SELECT 1 FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+            "SELECT m.id, c.conversation_id FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
             "WHERE c.account_id = ? AND c.wecom_conversation_id = ? AND m.direction = 'out' AND m.content = ? "
             "AND m.message_type = ? AND ABS(m.send_time - ?) <= 60 LIMIT 1",
             (account_ref, wecom_conversation_id, message["content"], message["message_type"], sent_at),
         )
         if echo:
+            message.update(conversation_id=echo["conversation_id"], wecom_conversation_id=wecom_conversation_id,
+                           message_row_id=echo["id"], outbound_echo=True)
             return False
         # 带 @ 的消息：工作台保存的正文前面多了「@成员名称」，发出去的原始正文记在 raw_json 里
         echo = db.query_one(
-            "SELECT 1 FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
+            "SELECT m.id, c.conversation_id FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
             "WHERE c.account_id = ? AND c.wecom_conversation_id = ? AND m.direction = 'out' AND m.message_type = ? "
             "AND ABS(m.send_time - ?) <= 60 AND json_extract(m.raw_json, '$.sent_content') = ? LIMIT 1",
             (account_ref, wecom_conversation_id, message["message_type"], sent_at, message["content"]),
         )
         if echo:
+            message.update(conversation_id=echo["conversation_id"], wecom_conversation_id=wecom_conversation_id,
+                           message_row_id=echo["id"], outbound_echo=True)
             return False
 
     # 会话和消息在同一件事务里确定：找到或建出这个账号下的会话，再写入消息
     is_image = bool(message.get("image"))
+    is_audio = bool(message.get("audio"))
+    is_video = bool(message.get("video"))
     last_message = message["content"][:200] or f"[{message['message_type'] or '消息'}]"
     # 消息、会话的摘要和版本号一起写入：工作台不会读到「版本号变了、消息还没存进去」的中间状态。
     # 重复的消息写不进去，版本号也不会变
@@ -1052,12 +1399,12 @@ def store_message(db: Database, message: dict[str, Any], account_id: int, node_i
             cursor = connection.execute(
                 "INSERT INTO messages (message_id, conversation_id, account_id, client_id, conversation_type, "
                 "sender_id, sender_name, receiver_id, content, content_type, message_type, event_type, direction, "
-                "send_time, received_at, raw_json, image_file, mentions, created_at) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "send_time, received_at, raw_json, image_file, audio_file, video_file, mentions, created_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (message["message_id"], conversation_id, account_ref, message["client_id"], conversation_type,
                  message["sender_id"], message["sender_name"], message["receiver_id"], message["content"],
                  message["content_type"], message["message_type"], message["event_type"], message["direction"],
-                 message["send_time"] or now, now, message["raw_json"], None,
+                 message["send_time"] or now, now, message["raw_json"], None, None, None,
                  json.dumps(message["mentions"], ensure_ascii=False) if message.get("mentions") else None, now),
             )
             connection.execute(
@@ -1091,6 +1438,11 @@ def store_message(db: Database, message: dict[str, Any], account_id: int, node_i
         import threading
         threading.Thread(target=download_image_with_retry,
                          args=(db, message["message_row_id"], node_ip), daemon=True).start()
+    elif is_audio or is_video:
+        import threading
+        media_kind = "voice" if is_audio else "video"
+        threading.Thread(target=download_media_with_retry,
+                         args=(db, message["message_row_id"], node_ip, media_kind), daemon=True).start()
     return True
 
 
@@ -1126,6 +1478,79 @@ def fetch_image(db: Database, message: dict[str, Any], node_ip: str) -> str | No
     image_file = f"{message['message_row_id']}-{message['message_id']}{extension}"
     (MEDIA_DIR / image_file).write_bytes(body)
     return image_file
+
+
+@active_task
+def fetch_media(db: Database, message: dict[str, Any], node_ip: str, media_kind: str) -> str | None:
+    """下载语音或视频并保存到 data/media。"""
+    host, client_id, http_port = account_endpoint(db, message["account_id"], node_ip)
+    try:
+        body, extension, _ = download_remote_media(
+            host, client_id, message[media_kind], media_kind, http_port=http_port)
+    except (WelingError, ValueError, OSError) as exc:
+        logger.info("%s 下载失败 message=%s: %s", media_kind, message["message_id"], exc)
+        return None
+    MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+    filename = f"{message['message_row_id']}-{message['message_id']}{extension}"
+    (MEDIA_DIR / filename).write_bytes(body)
+    return filename
+
+
+def download_media_with_retry(db: Database, message_row_id: int, node_ip: str, media_kind: str) -> None:
+    """后台重试下载语音或视频，成功后更新消息版本。"""
+    column = "audio_file" if media_kind == "voice" else "video_file"
+    for attempt, delay in enumerate((0, *IMAGE_RETRY_DELAYS)):
+        if delay:
+            time.sleep(delay)
+        while True:
+            outcome = download_media_attempt(db, message_row_id, node_ip, media_kind, column, attempt)
+            if outcome != "retry":
+                break
+            time.sleep(1)
+        if outcome == "done":
+            return
+    logger.warning("%s 下载失败，已放弃 row=%s", media_kind, message_row_id)
+
+
+@active_task
+def download_media_attempt(db: Database, message_row_id: int, node_ip: str, media_kind: str,
+                           column: str, attempt: int) -> str:
+    row = db.query_one(
+        f"SELECT account_id, message_id, raw_json FROM messages WHERE id = ? AND {column} IS NULL",
+        (message_row_id,),
+    )
+    if not row:
+        return "done"
+    try:
+        event = json.loads(row["raw_json"])
+    except (TypeError, ValueError):
+        return "retry"
+    data = event.get("data") if isinstance(event.get("data"), dict) else {}
+    payload = media_payload(data, media_kind)
+    if not payload:
+        return "retry"
+    message = {
+        "message_id": row["message_id"],
+        "message_row_id": message_row_id,
+        "account_id": row["account_id"],
+        media_kind: payload,
+    }
+    filename = fetch_media(db, message, node_ip, media_kind)
+    if not filename:
+        return "retry"
+    with db.connection() as connection:
+        cursor = connection.execute(
+            f"UPDATE messages SET {column} = ? WHERE id = ? AND {column} IS NULL",
+            (filename, message_row_id),
+        )
+        if cursor.rowcount:
+            connection.execute(
+                "UPDATE conversations SET updated_at = ?, message_version = COALESCE(message_version, 0) + 1 "
+                "WHERE conversation_id = (SELECT conversation_id FROM messages WHERE id = ?)",
+                (now_ts(), message_row_id),
+            )
+    logger.info("%s 下载成功 message=%s 第 %d 次尝试", media_kind, row["message_id"], attempt + 1)
+    return "done"
 
 
 # 图片刚收到时，微灵往往还没准备好这张图。按这个间隔重试（秒），全部失败后放弃

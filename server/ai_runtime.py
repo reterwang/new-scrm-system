@@ -5,6 +5,7 @@ Runtime 只负责生成建议，不直接发送；请求在后台线程里发出
 from __future__ import annotations
 
 import base64
+from importlib import import_module
 import json
 import logging
 import threading
@@ -13,6 +14,12 @@ import urllib.request
 import uuid
 from typing import Any
 
+try:
+    ai_reply_usage = import_module(".ai_reply_usage", __package__)
+except ModuleNotFoundError as exc:
+    if exc.name != f"{__package__}.ai_reply_usage":
+        raise
+    ai_reply_usage = None
 from .conversation_identity import wecom_id_of as wecom_id_of_db
 from .conversation_identity import wecom_id_of_message
 from .db import Database
@@ -21,6 +28,8 @@ from .settings import feature_applies_to, workspace_settings_for_account
 from .wecom import MEDIA_DIR, WelingError, sniff_image_type
 
 logger = logging.getLogger("qimu.ai")
+if ai_reply_usage is None:
+    logger.warning("AI 建议统计模块尚未就绪，建议回复功能继续运行")
 
 # 没有选择资产时的默认地址
 DEFAULT_RUNTIME_URL = "http://192.168.24.70:18119"
@@ -103,13 +112,15 @@ def build_request(db: Database, conversation_id: str, message_id: str) -> dict[s
         raise RuntimeError("消息不存在")
     history = list(reversed(db.query_all(
         "SELECT message_id, sender_id, sender_name, direction, message_type, content, received_at, send_time "
-        "FROM messages WHERE conversation_id = ? AND id < ? ORDER BY id DESC LIMIT ?",
+        "FROM messages WHERE conversation_id = ? AND id < ? AND direction IN ('in','out') "
+        "ORDER BY id DESC LIMIT ?",
         (conversation_id, current["id"], HISTORY_LIMIT),
     )))
     # Runtime 按企微账号区分会话，所以传企微账号的稳定 ID 和企微的真实会话 ID
     account = db.query_one("SELECT user_id FROM accounts WHERE id = ?", (int(current["account_id"]),))
     wecom_conversation_id = wecom_id_of_db(db, conversation_id) or conversation_id
     sender_name = current["sender_name"] or current["sender_id"]
+    account_id = (account["user_id"] if account else "") or ""
 
     def body_of(row) -> str:
         return row["content"] or f"[{row['message_type'] or '消息'}]"
@@ -128,8 +139,9 @@ def build_request(db: Database, conversation_id: str, message_id: str) -> dict[s
             # Runtime 身份保持企微的真实会话 ID 和账号的企微 user_id，和旧系统一致
             "conversation_id": wecom_conversation_id,
             "conversation_type": current["conversation_type"],
-            "account_id": (account["user_id"] if account else "") or "",
-            "binding_id": "",
+            "account_id": account_id,
+            # 生成与反馈使用同一个稳定绑定，不随账号换电脑或红绿切换改变。
+            "binding_id": f"qimu-{account_id or current['account_id']}",
         },
         "sender": {"sender_id": current["sender_id"], "sender_name": sender_name},
         "current_message": {
@@ -184,8 +196,11 @@ def prepare_suggestion(db: Database, conversation_id: str, message_id: str):
     if not current:
         return False
     generation = activation_id()
-    base_url = runtime_url(db)
-    body = json.dumps(build_request(db, conversation_id, message_id), ensure_ascii=False).encode("utf-8")
+    base_url = runtime_url(db).rstrip("/")
+    request_body = build_request(db, conversation_id, message_id)
+    if ai_reply_usage is not None:
+        ai_reply_usage.capture_request(db, conversation_id, message_id, request_body, base_url)
+    body = json.dumps(request_body, ensure_ascii=False).encode("utf-8")
     request = urllib.request.Request(
         base_url + "/api/chat", data=body, method="POST",
         headers={"Content-Type": "application/json; charset=utf-8"},
@@ -279,6 +294,8 @@ def on_new_message(db: Database, message: dict[str, Any]) -> None:
             return
         if current["previous_id"] is not None and current["previous_id"] > incoming["id"]:
             return
+        if ai_reply_usage is not None:
+            ai_reply_usage.register(db, conversation_id, message_id)
         if current["suggestion_message_id"] == message_id:
             if current["suggestion_status"] != "pending":
                 return
@@ -415,13 +432,20 @@ def save_suggestion(db: Database, conversation_id: str, message_id: str, result:
     """切回前发起的请求不能覆盖本次 activation 的建议。"""
     if generation is not None and generation != activation_id():
         return False
-    db.execute(
-        "UPDATE conversations SET suggestion_status = 'ready', suggestion = ?, suggestion_action = ?, "
-        "suggestion_images = ? WHERE conversation_id = ? AND suggestion_message_id = ? "
-        "AND suggestion_status = 'pending'",
-        ((result.get("reply") or "").strip(), result.get("final_action") or "", json.dumps(images),
-         conversation_id, message_id),
-    )
+    with db.transaction():
+        status = "ready"
+        if ai_reply_usage is not None:
+            record_id = ai_reply_usage.generated(db, conversation_id, message_id, result, images)
+            record = db.query_one("SELECT status FROM ai_reply_records WHERE record_id = ?", (record_id,)) if record_id else None
+            if record and record["status"] in {"direct", "modified", "unused"}:
+                status = "dismissed"
+        db.execute(
+            "UPDATE conversations SET suggestion_status = ?, suggestion = ?, suggestion_action = ?, "
+            "suggestion_images = ? WHERE conversation_id = ? AND suggestion_message_id = ? "
+            "AND suggestion_status = 'pending'",
+            (status, (result.get("reply") or "").strip(), result.get("final_action") or "", json.dumps(images),
+             conversation_id, message_id),
+        )
     return True
 
 
@@ -431,9 +455,12 @@ def generation_failed(db: Database, conversation_id: str, message_id: str, exc: 
     if generation is not None and generation != activation_id():
         return False
     logger.warning("AI 建议生成失败 message=%s: %s", message_id, exc)
-    db.execute(
-        "UPDATE conversations SET suggestion_status = 'failed' "
-        "WHERE conversation_id = ? AND suggestion_message_id = ? AND suggestion_status = 'pending'",
-        (conversation_id, message_id),
-    )
+    with db.transaction():
+        if ai_reply_usage is not None:
+            ai_reply_usage.failed(db, conversation_id, message_id, str(exc))
+        db.execute(
+            "UPDATE conversations SET suggestion_status = 'failed' "
+            "WHERE conversation_id = ? AND suggestion_message_id = ? AND suggestion_status = 'pending'",
+            (conversation_id, message_id),
+        )
     return True

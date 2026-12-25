@@ -109,11 +109,15 @@ class AccountReconnectTests(unittest.TestCase):
         self.assertEqual(query.call_args.kwargs["http_port"], 18161)
         self.assertEqual(self.account()["http_port"], 18161)
 
-    def test_failed_probes_keep_state_and_configuration(self):
+    def test_failed_probes_mark_offline_and_keep_connection_configuration(self):
+        self.db.execute("UPDATE accounts SET logged_in=1 WHERE id=90")
         before = self.account()
         with patch.object(self.wecom, "exec_command", side_effect=self.wecom.WelingError("timeout")):
-            self.assertIsNone(self.wecom.check_account_login(self.db, before))
-        self.assertEqual(self.account(), before)
+            self.assertEqual(self.wecom.check_account_login(self.db, before), 0)
+        after = self.account()
+        self.assertEqual(after["logged_in"], 0)
+        self.assertEqual({key: value for key, value in after.items() if key not in ("logged_in", "updated_at")},
+                         {key: value for key, value in before.items() if key not in ("logged_in", "updated_at")})
 
     def test_client_reuse_keeps_old_history_separate(self):
         new_uid = "2000000000000002"

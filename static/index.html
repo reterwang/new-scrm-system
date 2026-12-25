@@ -15,7 +15,7 @@
       <button class="rail-avatar rail-filter" type="button" id="allFilterButton" aria-label="全部对话" title="显示全部对话" aria-pressed="false"><svg><use href="./icons.svg#i-inbox"></use></svg><span class="rail-badge" data-type-badge="" hidden></span></button>
       <button class="rail-avatar rail-filter" type="button" id="groupFilterButton" aria-label="群聊" title="只看群聊" aria-pressed="false"><svg><use href="./icons.svg#i-users"></use></svg><span class="rail-badge" data-type-badge="group" hidden></span></button>
       <button class="rail-avatar rail-filter" type="button" id="privateFilterButton" aria-label="私聊" title="只看私聊" aria-pressed="false"><svg><use href="./icons.svg#i-user"></use></svg><span class="rail-badge" data-type-badge="private" hidden></span></button>
-      <button class="rail-avatar" type="button" id="exportPrivateButton" aria-label="导出私聊记录" title="导出当前账号全部私聊记录"><svg><use href="./icons.svg#i-down"></use></svg></button>
+      <button class="rail-avatar" type="button" id="exportPrivateButton" aria-label="导出会话数据" title="导出当前账号的会话数据" aria-haspopup="dialog" aria-controls="privateExportDialog" aria-expanded="false" disabled><svg><use href="./icons.svg#i-down"></use></svg></button>
       <!-- 当前账号自己的快捷输入 -->
       <button class="rail-avatar" type="button" id="quickInputButton" aria-label="配置快捷输入" title="配置快捷输入"><svg><use href="./icons.svg#i-edit"></use></svg></button>
       <button class="rail-avatar" type="button" aria-label="帮助" title="按 / 搜索会话"><svg><use href="./icons.svg#i-help"></use></svg></button>
@@ -42,7 +42,6 @@
       <div class="filter-row" role="tablist" aria-label="会话筛选">
         <button type="button" class="filter-pill is-active" data-filter="all" role="tab" aria-selected="true">全部</button>
         <button type="button" class="filter-pill" data-filter="unread" role="tab" aria-selected="false">未读 <span id="unreadCount">0</span></button>
-        <button type="button" class="filter-pill" data-filter="pending" role="tab" aria-selected="false">待回复 <span id="pendingCount">0</span></button>
       </div>
       <div class="conversation-list" id="conversationList" role="list"></div>
     </aside>
@@ -99,6 +98,30 @@
   <dialog class="image-preview" id="imagePreview" aria-label="图片预览">
     <button type="button" class="icon-btn" id="closeImagePreview" aria-label="关闭图片预览" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button>
     <img id="previewImage" alt="图片预览">
+  </dialog>
+
+  <dialog class="modal private-export" id="privateExportDialog" aria-labelledby="privateExportTitle" aria-describedby="privateExportNote" aria-busy="false">
+    <form method="dialog">
+      <div class="modal-head"><h2 id="privateExportTitle">导出会话数据</h2></div>
+      <p class="modal-note" id="privateExportNote"></p>
+      <div class="private-export-options">
+        <button type="button" class="private-export-option" data-private-export="messages" autofocus>
+          <strong>私聊会话记录（CSV）</strong>
+          <small>导出全部私聊消息，包含历史导入记录。</small>
+        </button>
+        <button type="button" class="private-export-option" data-private-export="contacts">
+          <strong>昵称与 ID（Excel）</strong>
+          <small>导出私聊客户和群聊的名称、ID 与类型，无法确认的 ID 留空。</small>
+        </button>
+        <button type="button" class="private-export-option" data-private-export="ai-usage">
+          <strong>AI建议回复使用记录（Excel）</strong>
+          <small>仅导出私聊的 AI 建议回复使用明细，共 9 列记录。</small>
+        </button>
+      </div>
+      <p class="private-export-status" id="privateExportProgress" role="status" hidden></p>
+      <p class="private-export-error" id="privateExportError" role="alert" hidden></p>
+      <div class="modal-actions"><button type="button" class="btn" id="privateExportCancel">取消</button></div>
+    </form>
   </dialog>
 
   <!-- 当前账号自己的快捷输入管理 -->

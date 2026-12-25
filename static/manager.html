@@ -40,7 +40,7 @@
 
         <section class="page-section" id="page-accounts" hidden>
           <div class="section-actions">
-            <p>登录状态是账号的基础状态；一个微灵可以挂载多个企微账号。</p>
+            <p>一小时无消息时可手动标记状态；收到消息自动恢复登录，微灵检测失败则显示未登录。</p>
             <label class="searchbox"><svg><use href="./icons.svg#i-search"></use></svg><input id="accountSearch" type="search" aria-label="搜索企微账号" placeholder="搜索账号"></label>
           </div>
           <div class="table-wrap">
@@ -49,6 +49,48 @@
               <tbody id="accountRows"></tbody>
             </table>
           </div>
+
+          <form class="feature account-status-notifications" id="accountStatusNotificationsForm" aria-labelledby="accountStatusTitle">
+            <div class="feature-head">
+              <h2 id="accountStatusTitle">状态提醒设置</h2>
+              <span class="account-status-enabled-label" id="accountStatusEnabledLabel">未启用</span>
+              <button class="toggle" type="button" id="accountStatusEnabled" role="switch" aria-checked="false" aria-label="启用账号状态提醒" disabled></button>
+            </div>
+            <p class="feature-desc">账号在「登录」「未登录」之间切换时发送提醒，相同状态不重复提醒。所有账号共用一个通知群。</p>
+            <div class="feature-body">
+              <div class="field-row">
+                <label for="accountStatusBot">应用机器人</label>
+                <div>
+                  <select class="input" id="accountStatusBot" aria-describedby="accountStatusBotHint" disabled><option value="">请选择应用机器人</option></select>
+                  <p class="field-hint" id="accountStatusBotHint">从「资产」中选择用于发送提醒的应用机器人。</p>
+                </div>
+              </div>
+              <div class="field-row">
+                <label for="accountStatusChat">共用通知群</label>
+                <div>
+                  <select class="input" id="accountStatusChat" aria-describedby="accountStatusChatHint" disabled><option value="">请选择通知群</option></select>
+                  <p class="field-hint" id="accountStatusChatHint">先选择机器人，再选择通知群。</p>
+                </div>
+              </div>
+              <div class="account-status-owners">
+                <h3>各账号要 @ 的成员</h3>
+                <p class="field-hint" id="accountStatusMembersHint">每个账号可单独选择一位群成员；选择「不@人」仍会发送群提醒。</p>
+                <div class="table-wrap">
+                  <table class="account-table account-status-owner-table" aria-label="账号状态提醒成员">
+                    <thead><tr><th>企微账号</th><th>状态变化时 @</th></tr></thead>
+                    <tbody id="accountStatusOwnerRows"><tr><td class="cell-empty" colspan="2">进入账号页后加载设置。</td></tr></tbody>
+                  </table>
+                </div>
+              </div>
+              <ul class="account-status-errors" id="accountStatusErrors" role="alert" hidden></ul>
+              <p class="field-hint account-status-future">保存后仅提醒后续的状态变化</p>
+              <div class="account-status-actions">
+                <button class="btn btn-primary" type="submit" id="accountStatusSave" disabled>保存</button>
+                <button class="btn" type="button" id="accountStatusReload">重新读取设置</button>
+                <p class="save-note" id="accountStatusSaveNote" role="status" aria-live="polite"></p>
+              </div>
+            </div>
+          </form>
         </section>
 
         <section class="page-section" id="page-assets" hidden>
@@ -98,20 +140,22 @@
         </section>
 
         <section class="page-section" id="page-group-settings" hidden>
-          <div class="section-actions section-actions--settings">
-            <div>
+          <div class="group-settings-toolbar" id="groupSettingsToolbar">
+            <div class="group-settings-heading">
               <button class="text-btn" type="button" id="backToGroups"><svg><use href="./icons.svg#i-layout"></use></svg>返回分组管理</button>
               <h2 class="group-title" id="groupSettingsTitle">分组设置</h2>
-              <p>加入这个分组的账号都按这里的设置工作。</p>
+              <p>设置对本组所有账号生效，修改后统一保存。</p>
             </div>
-            <div class="cluster">
-              <button class="btn" type="button" id="loadTemplateButton">载入模板</button>
-              <button class="btn" type="button" id="saveTemplateButton">保存为模板</button>
-              <button class="btn btn-primary" type="button" id="saveSettingsButton">保存设置</button>
+            <div class="group-settings-actions">
+              <p class="save-note" id="settingsSaved" aria-live="polite"></p>
+              <div class="group-settings-buttons">
+                <button class="btn" type="button" id="loadTemplateButton" disabled>载入模板</button>
+                <button class="btn" type="button" id="saveTemplateButton" disabled>保存为模板</button>
+                <button class="btn btn-primary" type="button" id="saveSettingsButton" disabled>保存设置</button>
+              </div>
             </div>
           </div>
-          <div class="settings-grid" id="groupSettings"></div>
-          <p class="save-note" id="settingsSaved" aria-live="polite"></p>
+          <div class="group-settings-root" id="groupSettings" aria-busy="false"></div>
         </section>
       </main>
     </div>
@@ -133,6 +177,17 @@
       <div class="modal-head"><h2 id="membershipTitle">管理账号</h2><button class="icon-btn" type="button" id="closeMembershipDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
       <div class="membership-options" id="membershipOptions"></div>
       <div class="modal-actions"><button class="btn" type="button" id="cancelMembership">取消</button><button class="btn btn-primary" type="submit">保存</button></div>
+    </form>
+  </dialog>
+
+  <dialog class="modal" id="accountAliasDialog">
+    <form method="dialog" id="accountAliasForm">
+      <div class="modal-head"><h2>账号头像别名</h2><button class="icon-btn" type="button" id="closeAccountAliasDialog" aria-label="关闭" title="关闭"><svg><use href="./icons.svg#i-close"></use></svg></button></div>
+      <p class="modal-note" id="accountAliasNote"></p>
+      <label class="field" for="accountAliasInput">头像别名</label>
+      <input class="input" id="accountAliasInput" maxlength="2" placeholder="例如：大麦、小二" aria-describedby="accountAliasHint">
+      <p class="field-hint" id="accountAliasHint">最多两个字，只显示在工作台左侧账号头像中。留空恢复企微名称首字。</p>
+      <div class="modal-actions"><button class="btn" type="button" id="cancelAccountAlias">取消</button><button class="btn btn-primary" type="submit" id="saveAccountAlias">保存</button></div>
     </form>
   </dialog>
 
@@ -215,5 +270,6 @@
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="./manager.js" defer></script>
   <script src="./settings.js" defer></script>
+  <script src="./account-status-notifications.js" defer></script>
 </body>
 </html>

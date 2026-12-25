@@ -19,6 +19,8 @@ let workspaceRevision = 0;
 let workspaceRequest = 0;
 let listActionPending = false;
 let listMenuAccountId = null;
+let privateExportAccountId = null;
+let privateExportController = null;
 
 const $ = (id) => document.getElementById(id);
 // 图标地址带上打开页面时的时间标记，每次打开都重新获取图标文件，不沿用浏览器缓存
@@ -41,7 +43,7 @@ const initialTypeFilter = savedTypeFilter();
 const keepTypeOnReload = initialTypeFilter !== null && performance.getEntriesByType("navigation")[0]?.type === "reload";
 // 会话列表一次显示的条数；滚到底部时每次再增加这么多条。
 const LIST_PAGE = 60;
-const state = { accountId: null, conversationId: null, filter: "all", typeFilter: initialTypeFilter ?? "group", search: "", files: [], mentions: [],
+const state = { accountId: null, conversationId: null, filter: "all", typeFilter: initialTypeFilter ?? "group", search: "", files: [], mentions: [], suggestionId: "",
   listCount: LIST_PAGE };
 let conversationListMarkup = "";
 
@@ -93,8 +95,14 @@ async function loadMessages(conversation) {
 const groupMembers = {};
 let mentionSearch = "";
 const drafts = new Map();
-// 正在编辑的 AI 建议：会话 ID -> 编辑框里的文字。定时刷新会换一批新的会话对象，编辑状态单独记在这里
+// 正在编辑的 AI 建议：会话 ID -> { text, recordId }。定时刷新会换一批新的会话对象，编辑状态单独记在这里
 const suggestionEdits = new Map();
+const suggestionKey = (conversationId, recordId) => JSON.stringify([conversationId, recordId]);
+// shown 在请求中或成功后不重复上报；失败时删除标记，之后真实显示时再试。
+const shownSuggestions = new Set();
+const showingSuggestions = new Set();
+// 按具体记录收起，避免刷新带回旧建议或发送完成时收起后来生成的新建议。
+const hiddenSuggestions = new Set();
 const renderedCount = {};
 // 消息区里现在画的是哪个会话的什么内容。内容没变时不重画，正在向上翻看的阅读位置就不会跳动
 let rendered = { conversation: null, key: "" };
@@ -330,11 +338,11 @@ async function post(path, body, method = "POST") {
   return response.status === 204 ? null : response.json();
 }
 
-function showToast(message) {
+function showToast(message, duration = 2000) {
   $("toast").textContent = message;
   $("toast").classList.add("is-visible");
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => $("toast").classList.remove("is-visible"), 2000);
+  toastTimer = setTimeout(() => $("toast").classList.remove("is-visible"), duration);
 }
 
 // 左侧的三个会话类型图标：全部对话、群聊、私聊，始终只有选中的那个高亮。
@@ -356,10 +364,11 @@ function renderTypeFilter() {
 }
 
 function renderRail() {
+  syncPrivateExportControls();
   $("accountRail").innerHTML = accounts.map((account) => {
     const unread = conversationsByAccount[account.id].reduce((sum, item) => sum + conversationUnread(item), 0);
     return `<button class="rail-account" type="button" data-account="${account.id}" aria-current="${account.id === state.accountId}" aria-label="${escapeHtml(account.name)}" title="${escapeHtml(account.name)}${account.offline ? "（未登录）" : ""}">
-      <span class="avatar ${account.tone}">${escapeHtml(account.mark)}</span>${unread ? `<span class="rail-badge">${unread}</span>` : ""}
+      <span class="avatar ${account.tone}">${escapeHtml(account.avatarAlias || account.mark)}</span>${unread ? `<span class="rail-badge">${unread}</span>` : ""}
     </button>`;
   }).join("");
   renderTypeFilter();
@@ -398,17 +407,16 @@ function firstVisibleConversation(box, top) {
 function renderList() {
   const box = $("conversationList");
   const conversations = currentConversations();
-  // 「未读」「待回复」的数字只统计当前选中的会话类型：只看群聊时是群聊的数量，只看私聊时是私聊的数量
+  // 「未读」的数字只统计当前选中的会话类型：只看群聊时是群聊的数量，只看私聊时是私聊的数量
   const ofSelectedType = (item) => !state.typeFilter || item.conversationType === state.typeFilter;
   const visible = conversations.filter((item) => {
     const matchSearch = !state.search || `${item.name} ${item.preview}`.toLowerCase().includes(state.search.toLowerCase());
-    const matchFilter = state.filter === "all" || (state.filter === "unread" && conversationUnread(item) > 0) || (state.filter === "pending" && item.pending);
+    const matchFilter = state.filter === "all" || (state.filter === "unread" && conversationUnread(item) > 0);
     // 会话类型：选中了群聊或私聊时，只留下这种会话；都没有选中时不过滤
     const matchType = ofSelectedType(item);
     return matchSearch && matchFilter && matchType;
   });
   $("unreadCount").textContent = String(conversations.filter((item) => conversationUnread(item) > 0 && ofSelectedType(item)).length);
-  $("pendingCount").textContent = String(conversations.filter((item) => item.pending && ofSelectedType(item)).length);
   const scrollTop = box.scrollTop;
   const viewportTop = box.getBoundingClientRect().top + box.clientTop;
   const anchor = scrollTop > 0 ? firstVisibleConversation(box, viewportTop) : null;
@@ -449,6 +457,41 @@ $("conversationList").addEventListener("scroll", (event) => {
   state.listCount += LIST_PAGE;
   renderList();
 }, { passive: true });
+function reportSuggestionAction(conversationId, recordId, action) {
+  if (!recordId) return;
+  const key = suggestionKey(conversationId, recordId);
+  if (action === "shown") {
+    if (shownSuggestions.has(key) || showingSuggestions.has(key)) return;
+    showingSuggestions.add(key);
+  }
+  post("/api/suggestion/action", { conversationId, recordId, action })
+    .then(() => { if (action === "shown") shownSuggestions.add(key); })
+    .catch(() => {})
+    .finally(() => { if (action === "shown") showingSuggestions.delete(key); });
+}
+
+function reportDisplayedSuggestion(conversationId, recordId) {
+  const key = suggestionKey(conversationId, recordId);
+  if (!recordId || document.visibilityState !== "visible" || shownSuggestions.has(key) || showingSuggestions.has(key)) return;
+  // 等本轮渲染结束，再确认 ready 建议确实仍在前台显示；后台拉到数据不算显示。
+  requestAnimationFrame(() => {
+    const box = $("suggestion");
+    const current = currentConversation();
+    if (document.visibilityState !== "visible" || box.hidden || !box.getClientRects().length
+      || current?.id !== conversationId || current.suggestion?.status !== "ready"
+      || current.suggestion.recordId !== recordId || box.dataset.conversationId !== conversationId || box.dataset.recordId !== recordId) return;
+    reportSuggestionAction(conversationId, recordId, "shown");
+  });
+}
+
+function hideSuggestion(conversationId, recordId) {
+  if (!recordId) return;
+  hiddenSuggestions.add(suggestionKey(conversationId, recordId));
+  if (suggestionEdits.get(conversationId)?.recordId === recordId) suggestionEdits.delete(conversationId);
+  const current = currentConversation();
+  if (current?.id === conversationId && current.suggestion?.recordId === recordId) renderSuggestion(current);
+}
+
 function renderSuggestion(conversation) {
   const box = $("suggestion");
   const enabled = config.settingAi !== false;
@@ -458,26 +501,33 @@ function renderSuggestion(conversation) {
     return;
   }
   const suggestion = conversation.suggestion || {};
-  if (suggestion.status !== "pending" && suggestion.status !== "ready") {
+  if ((suggestion.status !== "pending" && suggestion.status !== "ready")
+    || hiddenSuggestions.has(suggestionKey(conversation.id, suggestion.recordId))) {
     box.hidden = true;
     box.dataset.editing = "";
     return;
   }
   box.hidden = false;
+  box.dataset.conversationId = conversation.id;
+  box.dataset.recordId = suggestion.recordId || "";
+  box.dataset.messageId = suggestion.messageId || "";
   if (suggestion.status === "pending") {
     box.dataset.editing = "";
     box.innerHTML = `<div class="suggestion-head"><span class="suggestion-title">${icon("bolt")}AI 正在思考</span></div>`;
     return;
   }
+  reportDisplayedSuggestion(conversation.id, suggestion.recordId);
   // 客服正在编辑建议时保持编辑框，不被定时刷新打断。
   // 对应的 AI 建议已经换成了新的一条时，旧建议不再有用，放弃编辑
   const editing = suggestionEdits.get(conversation.id);
-  if (editing?.messageId && editing.messageId !== suggestion.messageId) suggestionEdits.delete(conversation.id);
+  if (editing && (editing.recordId !== (suggestion.recordId || "")
+    || editing.messageId !== (suggestion.messageId || ""))) suggestionEdits.delete(conversation.id);
   if (suggestionEdits.has(conversation.id)) {
     // 还在编辑同一条建议时不重建编辑框：重建会丢掉输入焦点、光标和选中的文字，打字就被打断了
     const editor = box.querySelector("textarea.suggestion-editor");
-    if (editor && box.dataset.editing === `${conversation.id}|${suggestion.messageId}`) return;
-    box.dataset.editing = `${conversation.id}|${suggestion.messageId}`;
+    const key = suggestionKey(conversation.id, suggestion.recordId || suggestion.messageId);
+    if (editor && box.dataset.editing === key) return;
+    box.dataset.editing = key;
     box.innerHTML = `<textarea class="suggestion-editor" aria-label="编辑 AI 建议">${escapeHtml(suggestionEdits.get(conversation.id).text)}</textarea>
       <div class="suggestion-actions" style="margin-top:6px"><button class="btn btn-primary btn-sm" type="button" data-act="save">保存并填入</button><button class="btn btn-sm" type="button" data-act="cancel">取消</button></div>`;
     return;
@@ -546,24 +596,33 @@ function renderMessages() {
   const senderOf = (message) => message.from === "out" ? account.name
     : (conversation.conversationType === "group" ? (message.senderName || conversation.name) : conversation.name);
   const html = conversation.messages.map((message) => {
+    if (message.from === "system") {
+      return `<div class="msg-system" data-message-id="${escapeHtml(message.id || "")}">
+        <span>${escapeHtml(message.text || message.rawText || "")}</span>
+        ${message.time ? `<time>${escapeHtml(message.time)}</time>` : ""}
+      </div>`;
+    }
     // 群聊里对方发来的消息，头像显示发送者名称的第一个字，和上方的名称对应；私聊里显示对方的
     const mark = conversation.conversationType === "group" && message.from === "in" && message.senderName
       ? message.senderName.trim().slice(0, 1) : conversation.mark;
     return `
-    <div class="msg ${message.from === "out" ? "msg--out" : ""}">
+    <div class="msg ${message.from === "out" ? "msg--out" : ""}" data-message-id="${escapeHtml(message.id || "")}">
       ${message.from === "in" ? `<span class="avatar avatar--sm ${conversation.tone}">${escapeHtml(mark)}</span>` : ""}
       <div class="msg-body">
         <span class="msg-meta">${escapeHtml(senderOf(message))} · ${escapeHtml(message.time)}</span>
         ${message.text ? `<div class="bubble">${formatMentions(message.text, message.mentions)}</div>` : ""}
         ${message.images?.length ? `<div class="msg-images">${message.images.map((url) => `<button type="button" data-preview="${escapeHtml(url)}" aria-label="预览图片"><img src="${escapeHtml(url)}" alt="图片"></button>`).join("")}</div>` : ""}
-        ${!message.text && !message.images?.length ? `<div class="bubble">${escapeHtml(message.kind === "image" ? "[图片加载失败]" : (message.rawText || `[${message.kind || "消息"}]`))}</div>` : ""}
+        ${message.audioUrl ? `<audio class="msg-audio" controls preload="metadata" src="${escapeHtml(message.audioUrl)}"></audio>` : ""}
+        ${message.videoUrl ? `<video class="msg-video" controls preload="metadata" src="${escapeHtml(message.videoUrl)}"></video>` : ""}
+        ${!message.text && !message.images?.length && !message.audioUrl && !message.videoUrl ? `<div class="bubble">${escapeHtml(message.kind === "image" ? "[图片加载失败]" : (message.rawText || `[${message.kind || "消息"}]`))}</div>` : ""}
         ${message.from === "out" ? `<span class="msg-status">${icon("check")}已发送</span>` : ""}
       </div>
     </div>`;
   }).join("");
   const scroller = $("messageScroller");
   // 内容和上次画的一样时不重画：重画会让正在向上翻看的阅读位置跳动
-  if (rendered.key === `${conversation.id}|${account.name}|${html}`) {
+  const key = `${conversation.id}|${account.name}|${html}`;
+  if (rendered.key === key) {
     renderSuggestion(conversation);
     renderContext(conversation, account);
     return;
@@ -576,8 +635,22 @@ function renderMessages() {
   const box = scroller.getBoundingClientRect();
   const last = scroller.lastElementChild?.getBoundingClientRect();
   const nearBottom = !last || (last.bottom - box.bottom < 120 && last.bottom >= box.bottom - 120);
+  // 同会话里其他消息变化时保留正在播放的音频/视频节点，避免刷新打断播放
+  const keepPlaying = !firstOpen ? new Map(
+    [...scroller.querySelectorAll("[data-message-id]")]
+      .map((element) => [element.dataset.messageId, element])
+      .filter(([, element]) => element.querySelector("audio, video"))
+  ) : new Map();
   scroller.innerHTML = html;
-  rendered = { conversation: conversation.id, key: `${conversation.id}|${account.name}|${html}` };
+  for (const element of scroller.querySelectorAll("[data-message-id]")) {
+    const previous = keepPlaying.get(element.dataset.messageId);
+    const media = previous?.querySelector("audio, video");
+    if (media && !media.paused && element.querySelector(media.tagName.toLowerCase())) {
+      const replacement = element.querySelector(media.tagName.toLowerCase());
+      replacement.replaceWith(media);
+    }
+  }
+  rendered = { conversation: conversation.id, key };
   syncMentionButton(conversation);
   loadGroupMembers(conversation);
   if (firstOpen || (grew && nearBottom)) scroller.scrollTop = scroller.scrollHeight;
@@ -660,13 +733,11 @@ function toggleMention(userId) {
 }
 
 function renderContext(conversation, account) {
-  const ids = conversation.conversationType === "group"
-    ? [conversation.peerId].filter(Boolean)
-    : (conversation.peerIds?.length ? conversation.peerIds : [conversation.peerId].filter(Boolean));
+  const ids = [conversation.peerId].filter(Boolean);
   const idLabel = conversation.conversationType === "group" ? "群 ID" : "对方 ID";
   const idContent = ids.length
     ? ids.map((id) => `<span class="kv-id"><span class="kv-id-text">${escapeHtml(id)}</span><button class="icon-btn icon-btn--xs" type="button" data-copy-id="${escapeHtml(id)}" aria-label="复制 ID" title="复制">${icon("copy")}</button></span>`).join("")
-    : `<span class="kv-id-empty">无法解析</span>`;
+    : `<span class="kv-id-empty">${conversation.conversationType === "group" ? "无法解析" : "无法确认"}</span>`;
   $("contextBody").innerHTML = `
     <div class="context-hero"><span class="avatar ${conversation.tone}">${escapeHtml(conversation.mark)}</span><div><h3>${escapeHtml(conversation.name)}</h3><p>${conversation.conversationType === "group" ? "企微群聊" : "企微客户"}</p></div></div>
     <section class="context-section"><h3>基本信息</h3>
@@ -679,7 +750,10 @@ function renderContext(conversation, account) {
 }
 
 function saveDraft() {
-  if (state.conversationId) drafts.set(state.conversationId, { text: $("replyText").value, files: [...state.files], mentions: [...state.mentions] });
+  const text = $("replyText").value;
+  // 正文和附件都清空后解除来源；手动改写、轮询和新建议不改变现有来源。
+  if (!text.trim() && !state.files.length) state.suggestionId = "";
+  if (state.conversationId) drafts.set(state.conversationId, { text, files: [...state.files], mentions: [...state.mentions], suggestionId: state.suggestionId });
 }
 function resizeReplyText() {
   const input = $("replyText");
@@ -692,6 +766,7 @@ function restoreDraft() {
   resizeReplyText();
   state.files = [...(draft?.files || [])];
   state.mentions = [...(draft?.mentions || [])];
+  state.suggestionId = draft?.suggestionId || "";
   renderFiles();
   renderMentionStrip();
 }
@@ -744,13 +819,49 @@ $("accountRail").addEventListener("click", (event) => {
   // data- 属性取出来是文字，账号 ID 是数字，比较前先转成数字
   if (button && Number(button.dataset.account) !== state.accountId) openAccount(Number(button.dataset.account));
 });
-async function exportPrivateMessages() {
+function syncPrivateExportControls() {
+  const pending = !!privateExportController;
+  $("exportPrivateButton").disabled = pending || !currentAccount();
+  $("privateExportDialog").setAttribute("aria-busy", String(pending));
+  $("privateExportDialog").querySelectorAll("[data-private-export]").forEach((button) => { button.disabled = pending; });
+  $("privateExportProgress").hidden = !pending;
+}
+
+function showPrivateExportDialog() {
+  if (privateExportController || $("privateExportDialog").open) return;
   const account = currentAccount();
   if (!account) { showToast("请先选择一个账号"); return; }
-  const button = $("exportPrivateButton");
-  button.disabled = true;
+  privateExportAccountId = account.id;
+  $("privateExportNote").textContent = `当前账号：「${account.name}」。导出不受会话筛选、搜索和分页影响。`;
+  $("privateExportError").hidden = true;
+  $("privateExportDialog").showModal();
+  $("exportPrivateButton").setAttribute("aria-expanded", "true");
+}
+
+async function exportPrivateData(kind) {
+  if (privateExportController) return;
+  const account = currentAccount();
+  if (!account || account.id !== privateExportAccountId) {
+    $("privateExportError").textContent = "当前账号已变更，请取消后重新打开导出选择。";
+    $("privateExportError").hidden = false;
+    return;
+  }
+  // 选定导出选项时固定账号和文件名，后续刷新或切换账号不改变这次下载。
+  const { id, name } = account;
+  const contacts = kind === "contacts";
+  const aiUsage = kind === "ai-usage";
+  const resource = aiUsage ? "ai-reply-usage" : (contacts ? "private-contacts" : "private-messages");
+  const label = aiUsage ? "AI建议回复使用记录" : (contacts ? "私聊与群聊 ID" : "全部私聊记录");
+  const controller = new AbortController();
+  privateExportController = controller;
+  $("privateExportError").hidden = true;
+  $("privateExportProgress").textContent = `正在导出「${name}」的${label}…`;
+  syncPrivateExportControls();
+  $("privateExportCancel").focus();
+  let notice = "";
+  let toastDuration = 2000;
   try {
-    const response = await fetch(`/api/accounts/${encodeURIComponent(account.id)}/private-messages/export?workspaceSlug=${encodeURIComponent(requestedSlug)}`);
+    const response = await fetch(`/api/accounts/${encodeURIComponent(id)}/${resource}/export?workspaceSlug=${encodeURIComponent(requestedSlug)}`, { signal: controller.signal });
     if (!response.ok) {
       let message = `导出失败（${response.status}）`;
       try { message = (await response.json()).detail || message; } catch {}
@@ -760,18 +871,50 @@ async function exportPrivateMessages() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${account.name}-私聊记录.csv`;
+    link.download = aiUsage ? `${name}-AI建议回复使用记录.xlsx` : (contacts ? `${name}-会话ID.xlsx` : `${name}-私聊记录.csv`);
     link.click();
     setTimeout(() => URL.revokeObjectURL(url), 1000);
-    showToast(`已导出「${account.name}」的全部私聊记录`);
+    notice = `已导出「${name}」的${label}`;
+    const unresolvedCount = Number(response.headers.get("X-Unresolved-Count"));
+    if (contacts && unresolvedCount > 0) {
+      notice += `；${unresolvedCount} 个会话的 ID 无法确认，已留空`;
+      toastDuration = 5000;
+    }
   } catch (error) {
-    showToast(error.message || "导出失败");
+    if (!controller.signal.aborted) {
+      $("privateExportError").textContent = error instanceof TypeError ? "下载失败，请检查网络连接后重试" : (error.message || "导出失败，请重试");
+      $("privateExportError").hidden = false;
+    }
   } finally {
-    button.disabled = false;
+    privateExportController = null;
+    syncPrivateExportControls();
+  }
+  if (notice) {
+    $("privateExportDialog").close();
+    showToast(notice, toastDuration);
+  } else if ($("privateExportDialog").open) {
+    $("privateExportDialog").querySelector(`[data-private-export="${kind}"]`).focus();
+  } else if (!$("exportPrivateButton").disabled && document.activeElement === document.body) {
+    $("exportPrivateButton").focus();
   }
 }
 
-$("exportPrivateButton").addEventListener("click", exportPrivateMessages);
+$("exportPrivateButton").addEventListener("click", showPrivateExportDialog);
+$("privateExportDialog").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-private-export]");
+  if (button) exportPrivateData(button.dataset.privateExport);
+});
+$("privateExportCancel").addEventListener("click", () => {
+  privateExportController?.abort();
+  $("privateExportDialog").close();
+});
+$("privateExportDialog").addEventListener("cancel", () => privateExportController?.abort());
+$("privateExportDialog").addEventListener("close", () => {
+  privateExportController?.abort();
+  privateExportAccountId = null;
+  $("exportPrivateButton").setAttribute("aria-expanded", "false");
+  if (!$("exportPrivateButton").disabled) $("exportPrivateButton").focus();
+});
 
 $("conversationList").addEventListener("click", (event) => {
   const button = event.target.closest("[data-conversation]");
@@ -804,32 +947,42 @@ $("suggestion").addEventListener("click", async (event) => {
   const conversation = currentConversation();
   if (!conversation) return;
   const suggestion = conversation.suggestion;
+  const box = $("suggestion");
+  // 后台刷新后页面可能还显示着上一条建议，不能把旧按钮的操作套在新建议上。
+  if (suggestion?.status !== "ready" || box.dataset.conversationId !== conversation.id
+    || box.dataset.recordId !== (suggestion.recordId || "")
+    || box.dataset.messageId !== (suggestion.messageId || "")) { renderSuggestion(conversation); return; }
+  const recordId = suggestion.recordId || "";
   const act = button.dataset.act;
   if (act === "dismiss") {
-    suggestion.status = "dismissed";
-    renderSuggestion(conversation);
-    post("/api/suggestion/dismiss", { conversationId: conversation.id }).catch(() => {});
+    if (recordId) hideSuggestion(conversation.id, recordId);
+    else { suggestion.status = "dismissed"; renderSuggestion(conversation); }
+    post("/api/suggestion/dismiss", { conversationId: conversation.id, recordId }).catch(() => {});
   }
   if (act === "use") {
-    $("replyText").value = suggestion.text;
+    $("replyText").value = suggestion.text || "";
+    state.suggestionId = recordId;
     resizeReplyText();
     addSuggestionImages(suggestion);
     saveDraft();
+    reportSuggestionAction(conversation.id, recordId, "fill");
     $("replyText").focus();
   }
   if (act === "edit") {
     // 编辑框里的文字单独记下来，定时刷新重画编辑框时用它
-    suggestionEdits.set(conversation.id, { text: suggestion.text || "", messageId: suggestion.messageId || "" });
+    suggestionEdits.set(conversation.id, { text: suggestion.text || "", recordId, messageId: suggestion.messageId || "" });
     renderSuggestion(conversation);
-    $("suggestion").querySelector("textarea").focus();
+    box.querySelector("textarea").focus();
   }
   if (act === "save") {
+    const text = box.querySelector("textarea").value.trim();
     suggestionEdits.delete(conversation.id);
-    suggestion.text = $("suggestion").querySelector("textarea").value.trim();
-    $("replyText").value = suggestion.text;
+    $("replyText").value = text;
+    state.suggestionId = recordId;
     resizeReplyText();
     addSuggestionImages(suggestion);
     saveDraft();
+    reportSuggestionAction(conversation.id, recordId, "edit");
     renderSuggestion(conversation);
   }
   if (act === "cancel") { suggestionEdits.delete(conversation.id); renderSuggestion(conversation); }
@@ -850,8 +1003,10 @@ function addSuggestionImages(suggestion) {
 // 编辑 AI 建议时，每改一个字都记下来
 $("suggestion").addEventListener("input", (event) => {
   if (!event.target.matches("textarea.suggestion-editor")) return;
-  const conversation = currentConversation();
-  if (conversation) suggestionEdits.set(conversation.id, { text: event.target.value, messageId: conversation.suggestion?.messageId || "" });
+  const conversationId = $("suggestion").dataset.conversationId;
+  const recordId = $("suggestion").dataset.recordId;
+  const messageId = $("suggestion").dataset.messageId;
+  if (conversationId) suggestionEdits.set(conversationId, { text: event.target.value, recordId, messageId });
 });
 
 // 回复与附件
@@ -961,8 +1116,17 @@ document.addEventListener("click", (event) => {
   if (!event.target.closest(".cluster")) { $("quickReplyMenu").hidden = true; closeMentionMenu(); }
 });
 
-// 发送：先发文字，再逐张发图片；全部成功后才清空输入框
+// 合并发送交给后台执行；失败后由客服手动重试，相同内容继续使用原 operationId。
 const sending = new Set();
+const replyOperations = new Map();
+function newReplyOperationId() {
+  // 内网 HTTP 页面也能使用 getRandomValues，不依赖仅限安全上下文的 randomUUID。
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+}
 $("replyForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const conversation = currentConversation();
@@ -970,25 +1134,30 @@ $("replyForm").addEventListener("submit", async (event) => {
   if (!conversation || sending.has(conversation.id)) return;
   const files = state.files.filter((file) => file.file);
   if (!text && !files.length && !state.mentions.length) return;
-  sending.add(conversation.id);
-  document.querySelector(".send-btn").disabled = true;
-  // 记下这次发送的文字、图片和 @。成功后只清掉这些，发送期间在输入框里继续写的内容保留
+  saveDraft();
+  // 固定这次发送的内容和草稿来源，之后切会话、继续输入和新建议都不改变本次请求。
+  const suggestionId = state.suggestionId;
+  const sentSuggestionId = conversation.suggestion?.recordId || "";
   const sentMentions = [...state.mentions];
   const sentFiles = [...files];
+  const fileNames = sentFiles.map((file) => file.file);
+  const atUserIds = sentMentions.map((item) => item.userId);
+  const signature = JSON.stringify([text, fileNames, atUserIds, suggestionId]);
+  let operation = replyOperations.get(conversation.id);
+  if (!operation || operation.signature !== signature) {
+    operation = { signature, operationId: newReplyOperationId() };
+    replyOperations.set(conversation.id, operation);
+  }
+  sending.add(conversation.id);
+  document.querySelector(".send-btn").disabled = true;
   try {
-    if (text && state.mentions.length) {
-      await post("/api/send/mention", { conversationId: conversation.id, content: text, atUserIds: state.mentions.map((item) => item.userId) });
-    } else if (text) {
-      await post("/api/send/text", { conversationId: conversation.id, content: text });
-    } else if (state.mentions.length) {
-      await post("/api/send/mention", { conversationId: conversation.id, content: "", atUserIds: state.mentions.map((item) => item.userId) });
-    }
-    if (files.length) await post("/api/send/image", { conversationId: conversation.id, files: files.map((file) => file.file) });
+    await post("/api/send/reply", { conversationId: conversation.id, content: text, files: fileNames, atUserIds, suggestionId, operationId: operation.operationId });
+    replyOperations.delete(conversation.id);
     // 只清这次发起发送的会话（A）的草稿。发送期间可能已经切到了别的会话（B），
     // 那时输入框、图片和 @ 显示的是 B 的内容，不能动；A 仍在当前时才更新输入区
     if (state.conversationId === conversation.id) {
-      // 输入框里还是发送时的内容才清空；发送期间继续写了新内容时保留
-      if ($("replyText").value.trim() === text) {
+      // 同样的文字如果已改为填入另一条建议，也属于新草稿，保留它和对应来源。
+      if ($("replyText").value.trim() === text && state.suggestionId === suggestionId) {
         $("replyText").value = "";
         resizeReplyText();
       }
@@ -996,26 +1165,27 @@ $("replyForm").addEventListener("submit", async (event) => {
       state.files = state.files.filter((item) => !sentFiles.includes(item));
       renderMentionStrip();
       renderFiles();
-      // 发送期间继续写的内容、新选的图片和 @ 留在 A 的草稿里
+      // 发送期间继续写的内容、新选的图片和 @ 留在 A 的草稿里；清空后才解除来源。
       saveDraft();
     } else {
       // 已切到 B 时，A 发送期间新增的内容保存在草稿里，同样只移除这次已发送的部分
       const draft = drafts.get(conversation.id);
       if (draft) {
-        if (draft.text.trim() === text) draft.text = "";
+        if (draft.text.trim() === text && draft.suggestionId === suggestionId) draft.text = "";
         draft.files = draft.files.filter((item) => !sentFiles.includes(item));
         draft.mentions = draft.mentions.filter((item) => !sentMentions.includes(item));
+        if (!draft.text.trim() && !draft.files.length) draft.suggestionId = "";
         if (!draft.text && !draft.files.length && !draft.mentions.length) drafts.delete(conversation.id);
       }
     }
-    conversation.suggestion.status = "dismissed";
-    post("/api/suggestion/dismiss", { conversationId: conversation.id }).catch(() => {});
-    await refresh();
+    // 状态由后台统一更新；本地只收起发送开始时的那条建议，不影响后来生成的新建议。
+    hideSuggestion(conversation.id, sentSuggestionId);
+    await refresh().catch(() => {});
   } catch (error) {
-    showToast(error.message || "发送失败");
+    showToast(error instanceof TypeError ? "发送失败，请检查网络连接后重试" : (error.message || "发送失败"));
   } finally {
     sending.delete(conversation.id);
-    document.querySelector(".send-btn").disabled = !!currentAccount()?.offline;
+    document.querySelector(".send-btn").disabled = !!currentAccount()?.offline || sending.has(state.conversationId);
   }
 });
 
@@ -1260,6 +1430,7 @@ for (const type of ["click", "focusin"]) {
 
 
 document.addEventListener("keydown", (event) => {
+  if (document.querySelector("dialog[open]")) return;
   if (event.key === "Escape" && !$("listMoreMenu").hidden) {
     event.preventDefault();
     closeListMenu(true);
@@ -1389,17 +1560,17 @@ refresh().catch((error) => {
   rendered = { conversation: null, key: "" };
 });
 // 服务重启后，页面上运行的脚本可能已经过期。定时检查一次，发现服务重启过就重新加载页面。
-// 输入框里还有没发出去的内容、或已选了图片或要 @ 的成员时不 reload，避免丢掉正在写的内容
+// 正在输入、编辑、使用对话框或下载时不 reload，避免打断操作
 async function watchServerRestart() {
   const opened = performance.timeOrigin;
-  // 输入框里还有没发出去的内容、已选了图片、要 @ 成员，或正在编辑 AI 建议时不 reload，避免丢掉正在写的内容
-  const typing = () => $("replyText").value.trim() || state.files.length || state.mentions.length || suggestionEdits.size;
+  const busy = () => $("replyText").value.trim() || state.files.length || state.mentions.length || suggestionEdits.size
+    || privateExportController || document.querySelector("dialog[open]");
   setInterval(async () => {
-    if (document.visibilityState !== "visible" || typing()) return;
+    if (document.visibilityState !== "visible" || busy()) return;
     let startedAt;
     try { const response = await fetch("/health"); if (!response.ok) return; startedAt = (await response.json()).startedAt; } catch { return; }
-    // 服务是在本页面打开之后才启动的，说明重启过
-    if (startedAt * 1000 > opened) location.reload();
+    // 健康检查等待期间也可能开始输入或打开对话框，返回后再次核对。
+    if (document.visibilityState === "visible" && !busy() && startedAt * 1000 > opened) location.reload();
   }, 30000);
 }
 watchServerRestart();

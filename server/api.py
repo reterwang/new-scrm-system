@@ -10,6 +10,8 @@ from starlette.concurrency import run_in_threadpool
 from pydantic import BaseModel, Field
 
 from . import wecom
+from .ai_runtime import ai_reply_usage
+from .account_status import account_login_status
 from .db import Database, now_ts
 from .runtime_paths import MEDIA_DIR, active_work
 
@@ -26,6 +28,10 @@ class WorkspaceCreate(BaseModel):
 
 class WorkspaceMembers(BaseModel):
     accountIds: list[int]
+
+
+class AccountAvatarAlias(BaseModel):
+    alias: str = Field(max_length=2)
 
 
 class SendText(BaseModel):
@@ -47,6 +53,15 @@ class SendTextWithMentions(BaseModel):
     # 只 @ 人不带文字时，正文可以为空
     content: str = Field(default="", max_length=4000)
     atUserIds: list[str] = Field(min_length=1)
+
+
+class SendReply(BaseModel):
+    conversationId: str = Field(min_length=1)
+    content: str = Field(default="", max_length=4000)
+    files: list[str] = Field(default_factory=list, max_length=20)
+    atUserIds: list[str] = Field(default_factory=list)
+    suggestionId: str = ""
+    operationId: str = Field(min_length=1, max_length=128)
 
 
 def get_db(request: Request) -> Database:
@@ -151,11 +166,13 @@ def set_workspace_accounts(workspace_id: int, body: WorkspaceMembers, request: R
                    (account_id, workspace_id, now))
     # 账号离开分组后，分组设置里为它指定的「@ 账号所有者」随之取消；账号重新加入后需要重新指定。
     # 账号可能是从别的分组移过来的，所以每个分组都按它现在实际有的账号清理
+    from .settings import prune_new_friend_members
     for row in db.query_all("SELECT id FROM workspaces"):
         workspace = int(row["id"])
         members = [int(item["account_id"]) for item in db.query_all(
             "SELECT account_id FROM workspace_accounts WHERE workspace_id = ?", (workspace,))]
         drop_notify_owners(db, workspace, members)
+        prune_new_friend_members(db, workspace)
     return {"ok": True}
 
 
@@ -177,19 +194,42 @@ def drop_notify_owners(db, workspace_id: int, account_ids: list[int]) -> None:
 @router.get("/accounts")
 def list_accounts(request: Request):
     db = get_db(request)
+    columns = {row["name"] for row in db.query_all("PRAGMA table_info(accounts)")}
+    # 待机后端在正式迁移前也能读取账号列表。
+    avatar_alias = "a.avatar_alias" if "avatar_alias" in columns else "NULL"
+    last_received = "a.last_message_received_at" if "last_message_received_at" in columns else (
+        "(SELECT MAX(received_at) FROM messages WHERE account_id = CAST(a.id AS TEXT) "
+        "AND event_type IN (11041,11042,11043,11044,11045))")
     rows = db.query_all(
         "SELECT a.id, a.node_ip, a.client_id, a.user_id, a.username, a.corp_name, a.logged_in, a.created_at, "
+        f"{avatar_alias} AS avatar_alias, {last_received} AS last_message_received_at, "
         "w.id AS workspace_id, w.name AS workspace_name, w.slug AS workspace_slug "
         "FROM accounts a LEFT JOIN workspace_accounts wa ON wa.account_id = a.id "
         "LEFT JOIN workspaces w ON w.id = wa.workspace_id ORDER BY a.id"
     )
+    now = now_ts()
     return {"items": [{
         "id": row["id"], "nodeIp": row["node_ip"], "clientId": row["client_id"],
         "userId": row["user_id"], "username": row["username"], "corpName": row["corp_name"],
+        "avatarAlias": row["avatar_alias"] or "",
         "loggedIn": bool(row["logged_in"]), "createdAt": row["created_at"],
+        "loginStatus": account_login_status(row, now),
+        "lastMessageReceivedAt": row["last_message_received_at"],
         "workspaceId": row["workspace_id"], "workspaceName": row["workspace_name"],
         "workspaceSlug": row["workspace_slug"],
     } for row in rows]}
+
+
+@router.put("/accounts/{account_id}/avatar-alias")
+def set_account_avatar_alias(account_id: int, body: AccountAvatarAlias, request: Request):
+    """别名只用于工作台账号头像，不修改企微名称和发送身份。"""
+    db = get_db(request)
+    alias = body.alias.strip()
+    with db.transaction() as connection:
+        cursor = connection.execute("UPDATE accounts SET avatar_alias = ? WHERE id = ?", (alias, account_id))
+        if not cursor.rowcount:
+            raise HTTPException(404, "账号不存在")
+    return {"ok": True, "avatarAlias": alias}
 
 
 @router.get("/nodes")
@@ -249,43 +289,107 @@ def conversation_members(conversation_id: str, request: Request):
     return {"items": items}
 
 
+def send_mentioned_reply(db: Database, conversation_id: str, account: dict,
+                         content: str, user_ids: list[str]) -> tuple[str, str]:
+    """发送并保存实际带 @ 的正文，由调用方持有会话发送锁。"""
+    member_ids = {member["userId"] for member in wecom.group_members(
+        account["node_ip"], account["client_id"], account["wecom_conversation_id"], account["http_port"])}
+    at_list = [user_id for user_id in dict.fromkeys(user_ids) if user_id in member_ids]
+    if not at_list:
+        raise HTTPException(400, "要 @ 的成员不在群里")
+    # 名称在外发前查好，避免发出后因查询失败而丢掉成功进度。
+    names = {row["user_id"]: row["name"] for row in db.query_all(
+        "SELECT user_id, name FROM group_members WHERE conversation_id = ?", (conversation_id,))}
+    for user_id in at_list:
+        if not names.get(user_id):
+            member = wecom.lookup_user(account["node_ip"], int(account["client_id"]), user_id)
+            if member and member["name"]:
+                names[user_id] = member["name"]
+    wecom.send_text_with_mentions(account["node_ip"], account["client_id"], account["wecom_conversation_id"],
+                                  content, at_list, http_port=account["http_port"])
+    shown = " ".join(f"@{names.get(user_id) or user_id}" for user_id in at_list)
+    shown = f"{shown} {content.strip()}".strip() if content.strip() else (shown or "[@成员]")
+    # 原始正文用于识别随后到达的微灵回显。
+    message_id = record_sent(db, conversation_id, account, shown, "rich_text",
+                             mentions=json.dumps(at_list, ensure_ascii=False))
+    db.execute("UPDATE messages SET raw_json = ? WHERE message_id = ?",
+               (json.dumps({"sent_content": content.strip()}, ensure_ascii=False), message_id))
+    return message_id, shown
+
+
 @router.post("/send/mention")
 def send_text_with_mentions(body: SendTextWithMentions, request: Request):
     """在群里发一条文字并 @ 指定成员。"""
     db = get_db(request)
     account = conversation_account(db, body.conversationId)
     with request.app.state.send_queue.lock_for(body.conversationId):
-        # 只 @ 仍然在群里的成员，已经退群的人不会被 @ 到
         try:
-            member_ids = {member["userId"] for member in wecom.group_members(
-                account["node_ip"], account["client_id"], account["wecom_conversation_id"], account["http_port"])}
-            at_list = [user_id for user_id in dict.fromkeys(body.atUserIds) if user_id in member_ids]
-            if not at_list:
-                raise HTTPException(400, "要 @ 的成员不在群里")
-            wecom.send_text_with_mentions(account["node_ip"], account["client_id"], account["wecom_conversation_id"],
-                                          body.content, at_list)
+            message_id, _ = send_mentioned_reply(db, body.conversationId, account, body.content, body.atUserIds)
         except wecom.WelingError as exc:
             raise HTTPException(502, f"发送失败：{exc}") from exc
-        # 工作台里显示成实际发出的样子：正文前面带上 @ 的成员。
-        # 成员名称来自群成员缓存；@ 消息发出前刚查询过群成员，缓存里还没有时按成员 ID 查询
-        names = {row["user_id"]: row["name"] for row in db.query_all(
-            "SELECT user_id, name FROM group_members WHERE conversation_id = ?", (body.conversationId,))}
-        for user_id in at_list:
-            if not names.get(user_id):
-                member = wecom.lookup_user(account["node_ip"], int(account["client_id"]), user_id)
-                if member and member["name"]:
-                    names[user_id] = member["name"]
-        # 工作台里保存的正文带上 @ 的成员，显示成实际发出的样子。
-        # 发出去的原始正文另外记在 raw_json 里：微灵随后会把这条消息回调一次，按原始正文识别它，避免显示两条
-        shown = " ".join(f"@{names.get(user_id) or user_id}" for user_id in at_list)
-        shown = f"{shown} {body.content.strip()}".strip() if body.content.strip() else (shown or "[@成员]")
-        original = body.content.strip()
-        # 微灵把带 @ 的消息标为 rich_text，这里保存成同样的类型，微灵回调这条消息时才能认出是同一条
-        message_id = record_sent(db, body.conversationId, account, shown, "rich_text",
-                                 mentions=json.dumps(at_list, ensure_ascii=False))
-        db.execute("UPDATE messages SET raw_json = ? WHERE message_id = ?",
-                   (json.dumps({"sent_content": original}, ensure_ascii=False), message_id))
-    return {"ok": True}
+    return {"ok": True, "messageId": message_id}
+
+
+@router.post("/send/reply")
+def send_reply(body: SendReply, request: Request):
+    """一次提交文字、图片和建议来源，每一步成功后保存进度。"""
+    db = get_db(request)
+    account = conversation_account(db, body.conversationId)
+    text = body.content.strip()
+    if not text and not body.files and not body.atUserIds:
+        raise HTTPException(400, "没有可发送的内容")
+    for name in body.files:
+        if not name or "/" in name or "\\" in name or ".." in name or not (UPLOAD_DIR / name).is_file():
+            raise HTTPException(400, "待发送的图片不存在，请重新选择")
+    with request.app.state.send_queue.lock_for(body.conversationId):
+        current = db.query_one("SELECT suggestion_message_id FROM conversations WHERE conversation_id = ?",
+                               (body.conversationId,))
+        current_source = current["suggestion_message_id"] if current else ""
+        try:
+            operation = ai_reply_usage.begin_send(db, body.conversationId, body.operationId,
+                                                  body.suggestionId, text, body.files, body.atUserIds)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        if operation["state"] == "sent":
+            return {"ok": True, "messageIds": operation["message_ids"]}
+        if operation["state"] != "new":
+            raise HTTPException(409, "这次发送已有成功内容或结果待确认，请先查看聊天记录，勿重复发送。")
+        ai_reply_usage.start_send(db, body.operationId)
+        try:
+            if body.atUserIds:
+                message_id, shown = send_mentioned_reply(db, body.conversationId, account, text, body.atUserIds)
+                ai_reply_usage.sent_part(db, body.operationId, message_id, text=shown)
+            elif text:
+                wecom.send_text(account["node_ip"], account["client_id"], account["wecom_conversation_id"],
+                                text, http_port=account["http_port"])
+                with db.transaction():
+                    message_id = record_sent(db, body.conversationId, account, text, "text")
+                    ai_reply_usage.sent_part(db, body.operationId, message_id, text=text)
+            for name in body.files:
+                wecom.send_image(account["node_ip"], account["client_id"], account["wecom_conversation_id"],
+                                 UPLOAD_DIR / name, http_port=account["http_port"])
+                with db.transaction():
+                    message_id = record_sent(db, body.conversationId, account, "", "image", image_file=name)
+                    ai_reply_usage.sent_part(db, body.operationId, message_id, image_file=name)
+            with db.transaction():
+                ai_reply_usage.finish_send(db, body.operationId)
+                # 群聊没有使用记录，仍收起发送开始时的建议，不影响后来到达的新建议。
+                if account["conversation_type"] == "group":
+                    db.execute("UPDATE conversations SET suggestion_status = 'dismissed' "
+                               "WHERE conversation_id = ? AND suggestion_message_id = ?",
+                               (body.conversationId, current_source))
+        except wecom.WelingError as exc:
+            uncertain = not str(exc).startswith(("微灵返回失败：", "当前后端未生效"))
+            ai_reply_usage.finish_send(db, body.operationId, error=str(exc), uncertain=uncertain)
+            raise HTTPException(502, f"发送失败：{exc}") from exc
+        except HTTPException as exc:
+            ai_reply_usage.finish_send(db, body.operationId, error=str(exc.detail))
+            raise
+        except Exception as exc:
+            ai_reply_usage.finish_send(db, body.operationId, error=str(exc), uncertain=True)
+            raise
+    operation = ai_reply_usage.operation(db, body.operationId)
+    return {"ok": True, "messageIds": operation["message_ids"]}
 
 
 @router.post("/upload")

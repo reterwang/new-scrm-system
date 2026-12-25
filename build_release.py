@@ -23,6 +23,7 @@ RESOURCE_SUFFIXES = {
     "static": {".html", ".js", ".css", ".svg", ".png", ".jpg", ".jpeg", ".webp", ".gif", ".ico", ".woff", ".woff2", ".ttf"},
     "excel": {".xlsx"},
 }
+REQUIRED_ROOT_FILES = ("silk_v3_decoder.exe",)
 HIDDEN_IMPORTS = (
     "uvicorn.logging", "uvicorn.loops.auto", "uvicorn.loops.asyncio",
     "uvicorn.protocols.http.auto", "uvicorn.protocols.http.h11_impl",
@@ -33,6 +34,11 @@ HIDDEN_IMPORTS = (
 
 
 def copy_resources(source: Path, target: Path) -> None:
+    for name in REQUIRED_ROOT_FILES:
+        path = source / name
+        if not path.is_file():
+            raise RuntimeError(f"Missing required root resource: {name}")
+        shutil.copy2(path, target / name)
     for folder, suffixes in RESOURCE_SUFFIXES.items():
         root = source / folder
         if not root.is_dir():
@@ -97,6 +103,7 @@ def main(argv: list[str] | None = None) -> int:
         "--add-data", f"{snapshot / 'server' / 'schema.sql'};server",
         "--add-data", f"{snapshot / 'static'};static",
         "--add-data", f"{snapshot / 'excel'};excel",
+        "--add-binary", f"{snapshot / 'silk_v3_decoder.exe'};.",
     ]
     for module in HIDDEN_IMPORTS:
         command.extend(["--hidden-import", module])

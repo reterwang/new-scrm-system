@@ -12,6 +12,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   let state = { workspaces: [] };
   let editingId = null;
   let toastTimer;
+  let aliasAccountId = null;
 
   async function api(path, options = {}) {
     const response = await fetch(path, {
@@ -36,7 +37,13 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   const accountName = (account) => account.username || account.corpName || `账号 ${account.id}`;
   const accountMark = (account) => (account.username || "账").slice(0, 1);
   const avatar = (account) => `<span class="avatar avatar--sm ${TONES[account.id % TONES.length]}">${escapeHtml(accountMark(account))}</span>`;
-  const badge = (account) => `<span class="badge ${account.loggedIn ? "badge--on" : "badge--off"}">${account.loggedIn ? "已登录" : "未登录"}</span>`;
+  const loginStatus = (account) => account.loggedIn ? "online" : "offline";
+  const statusLabel = (account) => account.loggedIn ? "登录" : "未登录";
+  const lastMessageLabel = (account) => account.lastMessageReceivedAt
+    ? new Date(account.lastMessageReceivedAt * 1000).toLocaleString("zh-CN", { timeZone: "Asia/Shanghai", hour12: false,
+      year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" })
+    : "尚未收到消息";
+  const badge = (account) => `<span class="badge ${loginStatus(account) === "online" ? "badge--on" : "badge--off"}" title="最近收到消息：${escapeHtml(lastMessageLabel(account))}">${statusLabel(account)}</span>`;
 
   function toast(message) {
     $("toast").textContent = message;
@@ -101,7 +108,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       return `<article class="workspace-row">
         <div class="workspace-id">${members[0] ? avatar(members[0]) : ""}<div><strong>${escapeHtml(workspace.name)}</strong><small>${members.length ? `${members.length} 个企微账号` : "尚未分配账号"}</small></div></div>
         <a class="workspace-link" href="${escapeHtml(workspaceURL(workspace.slug))}" target="_blank" rel="noopener" title="打开客服工作台">${icon("link")}<span>${escapeHtml(workspaceURL(workspace.slug))}</span></a>
-        <div class="workspace-members">${members.slice(0, 4).map(avatar).join("")}${members.length ? `<small>${members.filter((account) => account.loggedIn).length} 已登录</small>` : ""}</div>
+        <div class="workspace-members">${members.slice(0, 4).map(avatar).join("")}${members.length ? `<small>${members.filter((account) => loginStatus(account) === "online").length} 已登录</small>` : ""}</div>
         <div class="workspace-actions">
           <button class="icon-btn" type="button" data-copy="${escapeHtml(workspace.slug)}" title="复制链接" aria-label="复制${escapeHtml(workspace.name)}链接">${icon("copy")}</button>
           <button class="btn btn-sm" type="button" data-settings-for="${workspace.id}">${icon("sliders")}设置</button>
@@ -113,17 +120,18 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
 
   function renderAccounts() {
     const query = $("accountSearch").value.trim().toLowerCase();
-    const matches = accounts.filter((account) => [accountName(account), account.nodeIp, String(account.clientId), account.userId, ownerOf(account.id)?.name || "未分配"]
+    const matches = accounts.filter((account) => [accountName(account), account.avatarAlias || "", account.nodeIp, String(account.clientId), account.userId, ownerOf(account.id)?.name || "未分配"]
       .join(" ").toLowerCase().includes(query));
     $("accountRows").innerHTML = matches.map((account) => {
       const owner = ownerOf(account.id);
       return `<tr>
-        <td><div class="account-cell">${avatar(account)}<div><strong>${escapeHtml(accountName(account))}</strong><small>企微 ID ${escapeHtml(account.userId || "待补全")}</small></div></div></td>
-        <td><div><strong style="font-weight:500">${escapeHtml(account.nodeIp)}</strong><div class="cell-dim">${account.loggedIn ? "在线" : "离线"}</div></div></td>
+        <td><div class="account-cell">${avatar(account)}<div><strong>${escapeHtml(accountName(account))}</strong><small>企微 ID ${escapeHtml(account.userId || "待补全")}</small>${account.avatarAlias ? `<small>头像别名：${escapeHtml(account.avatarAlias)}</small>` : ""}</div></div></td>
+        <td><strong style="font-weight:500">${escapeHtml(account.nodeIp)}</strong></td>
         <td><span class="cell-muted">${account.clientId > 0 ? account.clientId : "未绑定"}</span></td>
         <td>${badge(account)}</td>
         <td>${owner ? `<a class="cell-link" href="${escapeHtml(workspaceURL(owner.slug))}" target="_blank" rel="noopener">${escapeHtml(owner.name)}${icon("open")}</a>` : `<span class="badge">未分配</span>`}</td>
         <td><div class="row-actions"><button class="btn btn-sm" type="button" data-quick-inputs="${account.id}" title="这个账号自己的快捷输入">${icon("edit")}快捷输入<span class="btn-count" data-quick-count="${account.id}"></span></button>
+          <button class="btn btn-sm" type="button" data-account-alias="${account.id}">别名</button>
           <button class="btn btn-sm" type="button" data-assign-group="${account.id}">${owner ? "调整" : "分配"}</button></div></td>
       </tr>`;
     }).join("") || `<tr><td class="cell-empty" colspan="6">${accounts.length ? "没有匹配的账号" : "还没有账号。把微灵的回调地址指向本系统，收到消息后会自动出现在这里。"}</td></tr>`;
@@ -174,7 +182,19 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   }
 
 
+  function openAccountAlias(accountId) {
+    const account = accounts.find((item) => item.id === accountId);
+    if (!account) return;
+    aliasAccountId = accountId;
+    $("accountAliasNote").textContent = accountName(account);
+    $("accountAliasInput").value = account.avatarAlias || "";
+    $("accountAliasDialog").showModal();
+    $("accountAliasInput").focus();
+  }
+
   document.addEventListener("click", (event) => {
+    const alias = event.target.closest("[data-account-alias]");
+    if (alias) { openAccountAlias(Number(alias.dataset.accountAlias)); return; }
     const nav = event.target.closest("[data-page]");
     if (nav) { showPage(nav.dataset.page); return; }
     const copy = event.target.closest("[data-copy]");
@@ -327,6 +347,25 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       await loadAll();
     }, targetId ? "所属分组已调整" : "已设为暂不分组");
   });
+  $("accountAliasForm").addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const accountId = aliasAccountId;
+    const button = $("saveAccountAlias");
+    if (accountId === null || button.disabled) return;
+    const alias = $("accountAliasInput").value.trim();
+    button.disabled = true;
+    try {
+      await api(`/api/accounts/${accountId}/avatar-alias`, { method: "PUT", body: JSON.stringify({ alias }) });
+      if (aliasAccountId === accountId) $("accountAliasDialog").close();
+      await loadAccounts();
+      toast(alias ? "头像别名已保存" : "已恢复账号首字头像");
+    } catch (error) {
+      toast(error.message || "别名保存失败");
+    } finally {
+      button.disabled = false;
+    }
+  });
+  ["closeAccountAliasDialog", "cancelAccountAlias"].forEach((id) => $(id).addEventListener("click", () => $("accountAliasDialog").close()));
   ["closeGroupAssignDialog", "cancelGroupAssign"].forEach((id) => $(id).addEventListener("click", () => $("groupAssignDialog").close()));
   ["closeWorkspaceDialog", "cancelWorkspace"].forEach((id) => $(id).addEventListener("click", () => $("workspaceDialog").close()));
   ["closeMembershipDialog", "cancelMembership"].forEach((id) => $(id).addEventListener("click", () => $("membershipDialog").close()));

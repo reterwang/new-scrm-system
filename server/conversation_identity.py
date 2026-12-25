@@ -14,6 +14,7 @@ from __future__ import annotations
 import re
 import sqlite3
 import uuid
+from collections.abc import Iterable
 
 from .db import now_ts
 
@@ -42,6 +43,23 @@ def peer_of(conversation_id: str, self_id: str) -> str | None:
     """只有唯一对端时，才将它用于需要指定单个用户的操作。"""
     peers = private_peer_ids(conversation_id, self_id)
     return next(iter(peers)) if len(peers) == 1 else None
+
+
+def resolve_private_peer_id(conversation_id: str, self_id: str,
+                            sender_ids: Iterable[str] = ()) -> str:
+    """展示和导出的客户 ID 只取同账号、同私聊的入站 sender_id，不从会话标识推断。
+
+    忽略空值和本方 ID；有多个不同对方时留空。只有入站记录确实来自本人时才显示自聊 ID。
+    """
+    self_id = str(self_id or "").strip()
+    senders = {str(sender or "").strip() for sender in sender_ids}
+    senders = {sender for sender in senders if re.fullmatch(r"[A-Za-z0-9_-]+", sender)}
+    peers = senders - {self_id}
+    if len(peers) == 1:
+        return next(iter(peers))
+    if not peers and self_id and senders == {self_id}:
+        return self_id
+    return ""
 
 
 _PEER_NAME_PLACEHOLDERS = {

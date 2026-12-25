@@ -13,6 +13,7 @@ from .normalizer import (
     MAX_INPUT_LENGTH, MAX_MENTIONS, CatalogCache, Product, compact,
     matching_products, recall_products, _candidate_evidence, _numbers,
     _proposal_mentions, _query_is_faithful, _original_spans, emit_product_event,
+    _condition_identity, _condition_only, _numeric_model_token,
 )
 
 
@@ -168,14 +169,20 @@ def _interpreted_mentions(response: object) -> list[dict]:
         for name, limit in (("model_queries", 4), ("brand_hints", 4), ("variant_constraints", 8), ("constraints", 12)):
             values = row.get(name, [])
             item[name] = [value[:300] for value in values[:limit] if isinstance(value, str) and value.strip()] if isinstance(values, list) else []
-        if not item["model_queries"]:
-            item["model_queries"] = [item["source"]]
+        numeric = _numeric_model_token(item["source"])
+        if numeric:
+            item["model_queries"] = [numeric]
         attributes = row.get("attributes", [])
         item["attributes"] = [{name: str(value.get(name) or "")[:300]
                                for name in ("name", "value", "source_text", "polarity")}
                               for value in attributes[:MAX_FIELDS] if isinstance(value, dict)] if isinstance(attributes, list) else []
         mentions.append(item)
     return mentions
+
+
+def _condition_identity_conflict(value: str, key: str, candidates: list[dict]) -> bool:
+    return (_condition_identity(value)
+            and not any(_key(candidate.get(key, "")) == _key(value) for candidate in candidates))
 
 
 def _lookup_draft(products: tuple[Product, ...], fields: list[dict]) -> list[Product]:
@@ -274,6 +281,18 @@ class FieldCompletionService:
                                    input_line_count=max(1, len(text.splitlines())))
                 interpretation = interpret(text, schema, knowledge.brands)
                 items = _interpreted_mentions(interpretation)
+                numeric = _numeric_model_token(text)
+                if numeric:
+                    items = [{"id": "m0", "source": text, "model_queries": [numeric], "brand_hints": [],
+                              "attributes": [], "variant_constraints": [], "constraints": []}]
+                for item in items:
+                    if _numeric_model_token(item["source"]):
+                        item["brand_hints"] = [hint for hint in item["brand_hints"]
+                                               if _key(hint) not in {"苹果", "apple"}
+                                               or re.search(r"苹果|iphone|\bapple\b", text, re.I)]
+                if not items and _condition_only(text):
+                    items = [{"id": "m0", "source": text, "model_queries": [], "brand_hints": [],
+                              "attributes": [], "variant_constraints": [], "constraints": [text]}]
                 emit_product_event(self.logger, "product_identification_completed",
                                    elapsed_ms=round((time.perf_counter() - stage_started) * 1000),
                                    has_products=bool(items), mention_count=len(items),
@@ -315,6 +334,8 @@ class FieldCompletionService:
                                    error_kind="missing_normalized_text", mention_count=len(items), has_products=True)
                 return {**result, "failure_stage": failure_stage, "reason": "模型未返回补全后的完整文本，请重新生成"}
             mentions = []
+            repaired_identity = False
+            repaired_numeric = False
             raw_mentions = response.get("mentions", [])
             if isinstance(raw_mentions, list):
                 for index, proposal in enumerate(raw_mentions[:MAX_MENTIONS]):
@@ -346,26 +367,72 @@ class FieldCompletionService:
                     category = proposal.get("category")
                     category = category.strip() if isinstance(category, str) else ""
                     identities = {"brand": brand, "model": model, "category": category}
+                    condition_conflict = False
+                    for key, field_name in (("brand", "品牌名称"), ("model", "型号名称")):
+                        if _condition_identity_conflict(identities[key], key, candidates):
+                            identities[key] = ""
+                            condition_conflict = True
+                        invalid = [field for field in fields if field["name"] == field_name
+                                   and _condition_identity_conflict(field["value"], key, candidates)]
+                        if invalid:
+                            fields = [field for field in fields if field not in invalid]
+                            condition_conflict = True
                     for key, field_name in (("brand", "品牌名称"), ("model", "型号名称"), ("category", "一级类目名称")):
                         if not identities[key]:
                             value = next((field["value"] for field in fields if field["name"] == field_name), "")
                             values = {candidate.get(key) for candidate in identity_pool if candidate.get(key)}
-                            identities[key] = value or (next(iter(values)) if len(values) == 1 else "")
+                            identities[key] = value or (next(iter(values)) if len(values) == 1 and not condition_conflict else "")
+                    source = context["source"] if context else source
+                    numeric = _numeric_model_token(source)
+                    if not numeric and _numeric_model_token(text):
+                        source, numeric = text, _numeric_model_token(text)
+                    apple_supported = any(_key(candidate.get("brand", "")) in {"苹果", "apple"}
+                                          and numeric in _numbers(candidate.get("model", ""))
+                                          for candidate in candidates) if numeric else False
+                    apple_proposed = (_key(identities["brand"]) in {"苹果", "apple"}
+                                      or bool(re.search(r"苹果|iphone|\bapple\b", identities["model"] + " " + product_text, re.I)))
+                    aliases = ("苹果", "apple", "iphone") if _key(identities["brand"]) in {"苹果", "apple"} else (identities["brand"],)
+                    explicit_brand = bool(numeric and identities["brand"] and any(re.search(
+                        re.escape(alias) + r"\s*" + re.escape(numeric) + r"(?![0-9])",
+                        unicodedata.normalize("NFKC", text), re.I) for alias in aliases))
+                    numeric_conflict = bool(numeric and not explicit_brand
+                                            and (not candidates or (apple_proposed and not apple_supported)))
+                    if numeric_conflict:
+                        identities.update(brand="", model=numeric, category="")
+                        fields, sources = [], []
                     brand, model, category = (identities[key] for key in ("brand", "model", "category"))
                     category = "平板" if category in {"平板", "平板电脑"} else "手机" if category == "手机" else ""
                     other = normalize_other_description(proposal.get("other_description"))
-                    source = context["source"] if context else source
+                    mention_reason = str(proposal.get("reason") or "模型根据商品知识生成")[:500]
+                    if numeric_conflict:
+                        repaired_identity = repaired_numeric = True
+                        product_text, other = source or text, ""
+                        mention_reason = "纯数字缺少相应目录证据，不补默认品牌，保留原数字。"
+                    if condition_conflict and not numeric_conflict:
+                        repaired_identity = True
+                        # Preserve original units and qualifiers instead of rebuilding a positive condition.
+                        product_text = other = text if _condition_only(text) else source
+                        for constraint in context.get("constraints", []) if context else []:
+                            if constraint in text and constraint not in other:
+                                other += "，" + constraint
+                        for field in fields:
+                            if field["name"] == "其他描述":
+                                field["value"] = other
                     mentions.append({"id": context["id"] if context else f"m{index}", "text": source,
                                      "normalized_text": product_text, "brand": brand, "model": model, "category": category,
                                      "other_description": other[:500],
                                      "status": "generated",
-                                     "reason": str(proposal.get("reason") or "模型根据商品知识生成")[:500],
+                                     "reason": mention_reason,
                                      "fields": [{**item, "status": "generated", "source": []} for item in fields],
                                      "candidates": candidates, "source": sources})
+            if repaired_identity:
+                normalized = "\n".join(item["normalized_text"] or item["text"] for item in mentions)
             changed = normalized != text
             reason = response.get("reason")
             reason = str(reason)[:500] if isinstance(reason, str) and reason.strip() else (
                 "已根据品牌、型号及其属性补全描述" if changed else "模型判断原表述无需修改")
+            if repaired_numeric:
+                reason = "纯数字品牌只使用对应目录证据，未匹配的数字按原文保留。"
             matches = [{"brand": candidate["brand"], "model": candidate["model"], "source": candidate.get("source", [])}
                        for item in references for candidate in item.get("candidates", [])]
             returned_ids = {item["id"] for item in mentions}

@@ -254,7 +254,7 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
   min-height: 0;
   overflow: hidden;
 }
-.account-stack { display: flex; min-height: 0; flex: 0 1 auto; flex-direction: column; gap: 8px; max-height: max(0px, calc(100dvh - 360px)); overflow-y: auto; padding: 2px 10px; scrollbar-width: thin; }
+.account-stack { display: flex; min-height: 0; flex: 0 1 auto; flex-direction: column; gap: 8px; max-height: max(0px, calc(100dvh - 360px)); overflow-y: auto; padding: 6px 10px; scrollbar-width: thin; }
 .rail-account {
   position: relative;
   display: grid;
@@ -441,6 +441,8 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .day-divider::before, .day-divider::after { height: 1px; flex: 1; background: var(--line); content: ""; }
 .msg { display: flex; gap: 10px; margin-bottom: 16px; }
 .msg--out { flex-direction: row-reverse; }
+.msg-system { align-self: center; max-width: 86%; margin-bottom: 16px; color: var(--muted); font-size: 12px; line-height: 1.6; text-align: center; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg-system time { display: block; margin-top: 3px; font-size: 11px; }
 .msg-body { display: flex; max-width: 62%; flex-direction: column; gap: 4px; }
 .msg--out .msg-body { align-items: flex-end; }
 .msg-meta { padding: 0 4px; color: var(--muted); font-size: 11px; }
@@ -458,6 +460,8 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .msg-images { display: flex; flex-wrap: wrap; gap: 6px; max-width: 420px; }
 .msg-images button { overflow: hidden; padding: 0; border: 0; border-radius: 8px; background: var(--panel-soft); cursor: zoom-in; }
 .msg-images img { display: block; max-width: 220px; max-height: 180px; object-fit: cover; }
+.msg-audio, .msg-video { display: block; max-width: min(420px, 100%); border-radius: 8px; }
+.msg-video { max-height: 320px; background: #000; }
 .msg-status { padding: 0 4px; color: var(--muted); font-size: 11px; }
 .msg--out .msg-status { display: inline-flex; align-items: center; gap: 3px; color: var(--green); }
 .msg-status svg { width: 13px; height: 13px; }
@@ -659,6 +663,7 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .account-cell { display: flex; align-items: center; gap: 10px; }
 .account-cell strong { display: block; font-weight: 600; }
 .account-cell small { display: block; color: var(--muted); font-size: 12px; }
+.account-login-actions { display: flex; gap: 6px; margin-top: 6px; }
 .cell-muted { color: var(--ink-2); font-family: var(--mono); font-size: 12px; }
 .cell-dim { color: var(--muted); font-family: var(--mono); font-size: 12px; }
 .cell-link { display: inline-flex; align-items: center; gap: 5px; color: var(--accent); font-size: 13px; }
@@ -714,7 +719,6 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .segmented button { height: 30px; padding: 0 16px; border: 0; border-radius: 6px; background: transparent; color: var(--ink-2); font-size: 13px; cursor: pointer; }
 .segmented button.is-active { background: var(--panel); color: var(--ink); font-weight: 600; box-shadow: 0 1px 2px rgba(0, 0, 0, .08); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
-.input--inline { width: auto; min-width: 160px; }
 .modal-note { margin: 0 0 12px; color: var(--muted); font-size: 13px; }
 /* 选择账号的对话框：每个账号一个按钮，和左侧账号栏的头像一致 */
 .account-picker-list { display: flex; flex-direction: column; gap: 6px; max-height: 320px; overflow: auto; }
@@ -722,6 +726,16 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .account-picker-item:hover, .account-picker-item:focus-visible { border-color: var(--accent); background: var(--accent-soft); outline: 0; }
 .account-picker-item .avatar { flex: none; }
 .account-picker-item small { color: var(--muted); }
+/* 导出选择放在原生对话框中，避免被左侧账号栏裁切。 */
+.private-export-options { display: flex; flex-direction: column; gap: 8px; }
+.private-export-option { width: 100%; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel); text-align: left; }
+.private-export-option:hover:not(:disabled) { border-color: var(--accent); background: var(--accent-soft); }
+.private-export-option strong { display: block; font-size: 13px; font-weight: 600; }
+.private-export-option small { display: block; margin-top: 4px; color: var(--muted); font-size: 12px; }
+.private-export-option:disabled, #exportPrivateButton:disabled { opacity: .5; }
+.private-export-status, .private-export-error { margin: 4px 0 0; font-size: 13px; }
+.private-export-status { color: var(--ink-2); }
+.private-export-error { color: #c43d3d; }
 .send-confirm { width: 460px; }
 .send-confirm-preview { max-height: 180px; overflow: auto; padding: 9px 11px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--panel-soft); }
 .send-confirm-text { font-size: 13px; line-height: 1.65; white-space: pre-wrap; word-break: break-word; }
@@ -808,6 +822,27 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .owner-row { display: flex; align-items: center; gap: 10px; margin-bottom: 6px; font-size: 13px; }
 .owner-row > span { min-width: 120px; }
 .owner-row .input { width: auto; min-width: 160px; }
+/* 新好友：各账号内部成员与三类处理状态 */
+.new-friend-account { margin-bottom: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.new-friend-account .column-row { justify-content: space-between; }
+.new-friend-account strong { font-size: 13px; }
+.new-friend-selected { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.new-friend-member-picker { flex-wrap: nowrap; margin-top: 6px; }
+.new-friend-members { align-items: start; }
+.new-friend-records > .column-row { justify-content: space-between; }
+.new-friend-records .table-wrap { margin-top: 10px; }
+.new-friend-records td { min-width: 140px; max-width: 300px; vertical-align: top; white-space: normal; overflow-wrap: anywhere; }
+.new-friend-records td:last-child { min-width: 82px; }
+.new-friend-records small { display: block; margin-top: 5px; color: var(--muted); font-size: 11px; }
+.new-friend-records details { margin-top: 6px; font-size: 12px; }
+.new-friend-records pre { max-height: 180px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-size: 11px; }
+.new-friend-record-error { margin-top: 6px; color: #c43d3d; font-size: 12px; }
+.new-friend-status { font-size: 12px; }
+.new-friend-status[data-tone="ok"] { color: var(--green); }
+.new-friend-status[data-tone="review"] { color: var(--amber); }
+.new-friend-status[data-tone="error"] { color: #c43d3d; }
+.new-friend-pagination { display: flex; align-items: center; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+.new-friend-pagination > span { margin-right: auto; }
 /* 白名单：读出来的群 ID 列表 */
 /* 群 ID 是没有空格的长串，允许在任意位置断行，避免撑出容器 */
 .whitelist-ids { display: flex; max-height: 120px; flex-wrap: wrap; gap: 4px 6px; overflow: auto; margin-top: 6px; min-width: 0; }
@@ -824,3 +859,140 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .section-actions--settings .text-btn svg { width: 14px; height: 14px; }
 .group-title { margin: 0 0 2px; font-size: 16px; font-weight: 600; }
 .section-actions--settings p { margin: 0; }
+
+/* 账号页：所有账号共用的状态提醒设置 */
+.account-status-notifications { margin-top: 24px; }
+.account-status-enabled-label { color: var(--muted); font-size: 12px; }
+.account-status-notifications .field-row { align-items: start; }
+.account-status-notifications .field-row > label { padding-top: 9px; }
+.account-status-notifications .field-row > div { max-width: 560px; }
+.account-status-notifications .field-hint { margin-bottom: 0; line-height: 1.6; }
+.account-status-owners { margin-top: 20px; }
+.account-status-owners h3 { margin: 0; color: var(--ink-2); font-size: 13px; font-weight: 600; }
+.account-status-owners .table-wrap { margin-top: 10px; }
+.account-status-owner-table th { width: 50%; }
+.account-status-owner-table td { white-space: normal; overflow-wrap: anywhere; }
+.account-status-owner-table td strong { display: block; font-weight: 500; }
+.account-status-owner-table td small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; }
+.account-status-owner-table .input { max-width: 360px; }
+.account-status-owner-table .cell-empty { padding: 22px; }
+.account-status-errors { margin: 14px 0 0; padding: 10px 14px 10px 30px; border: 1px solid #efd6b1; border-radius: var(--radius-sm); background: #fffbf2; color: #8a5819; font-size: 12px; line-height: 1.8; overflow-wrap: anywhere; }
+.account-status-notifications .account-status-future { margin-top: 16px; }
+.account-status-actions { display: flex; align-items: center; gap: 10px; margin-top: 12px; }
+.account-status-actions .save-note { margin: 0; line-height: 1.6; }
+.account-status-actions .save-note[data-tone="success"] { color: var(--green); }
+.account-status-actions .save-note[data-tone="error"] { color: #c43d3d; }
+.account-status-notifications :is(button, select):disabled { opacity: .55; }
+.account-status-notifications .toggle:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+
+/* 分组设置：固定功能目录和单面板。只在这个页面打开时调整外围最小宽度。 */
+.group-settings-open { min-width: 320px; --group-settings-banner-height: 60px; --group-settings-toolbar-height: 122px; }
+.group-settings-open .topbar { position: sticky; top: 0; z-index: 30; height: auto; min-height: 60px; gap: 12px; }
+#page-group-settings { min-width: 0; }
+.group-settings-toolbar { position: sticky; top: var(--group-settings-banner-height, 60px); z-index: 20; display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 12px 24px; margin: -10px 0 20px; padding: 12px 0 16px; border-bottom: 1px solid var(--line); background: var(--bg); }
+.group-settings-heading { min-width: 0; }
+.group-settings-heading .text-btn { display: inline-flex; align-items: center; gap: 6px; margin-bottom: 6px; color: var(--ink-2); font-size: 12px; }
+.group-settings-heading .text-btn svg { width: 14px; height: 14px; }
+.group-settings-heading .group-title { margin: 0; font-size: 20px; overflow-wrap: anywhere; }
+.group-settings-heading p { margin: 4px 0 0; color: var(--muted); font-size: 12px; }
+.group-settings-actions { display: flex; flex-direction: column; align-items: flex-end; gap: 8px; }
+.group-settings-actions .save-note { min-height: 18px; margin: 0; }
+.group-settings-actions .save-note[data-tone="dirty"] { color: #99620c; }
+.group-settings-buttons { display: flex; flex-wrap: wrap; gap: 8px; }
+.group-settings-buttons button:disabled { opacity: .55; }
+.group-settings-layout { display: grid; grid-template-columns: 190px minmax(0, 1fr); align-items: start; gap: 24px; }
+.group-settings-nav { position: sticky; top: calc(var(--group-settings-banner-height, 60px) + var(--group-settings-toolbar-height, 122px) + 12px); display: flex; flex-direction: column; gap: 4px; padding: 12px 8px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.group-settings-nav-title { margin: 0 8px 8px; color: var(--muted); font-size: 12px; }
+.group-settings-nav-item { display: flex; width: 100%; min-height: 44px; align-items: center; justify-content: space-between; gap: 6px; padding: 9px 10px; border: 0; border-radius: var(--radius-sm); background: transparent; text-align: left; font-size: 13px; }
+.group-settings-nav-item:hover { background: var(--hover); }
+.group-settings-nav-item.is-active { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.group-settings-nav-item small { flex: 0 0 auto; color: var(--muted); font-size: 10px; font-weight: 400; }
+.group-settings-nav-item small[data-state="on"] { color: #278150; }
+.group-settings-nav-note { margin: 10px 8px 0; padding-top: 12px; border-top: 1px solid var(--line); color: var(--muted); font-size: 11px; }
+.group-settings-panels { min-width: 0; max-width: 1160px; }
+#page-group-settings .group-settings-panel { padding: 24px 28px; }
+#page-group-settings .feature-head { flex-wrap: wrap; gap: 8px 12px; }
+#page-group-settings .feature-head h2 { font-size: 18px; }
+.group-settings-feature-state { color: var(--muted); font-size: 12px; }
+#page-group-settings .feature-desc { max-width: 760px; margin: 8px 0 0; line-height: 1.8; }
+#page-group-settings .feature-body { margin-top: 22px; padding-top: 22px; }
+#page-group-settings .field-row { grid-template-columns: minmax(0, 1fr); align-items: start; gap: 6px 20px; margin-bottom: 22px; }
+#page-group-settings .field-row:last-child { margin-bottom: 0; }
+#page-group-settings .field-row > label { color: var(--ink-2); font-size: 13px; font-weight: 500; }
+#page-group-settings .field-row > div, #page-group-settings .field-row > .input { width: 100%; min-width: 0; max-width: 640px; }
+#page-group-settings :is(.input, .textarea) { min-width: 0; max-width: 100% !important; }
+#page-group-settings .field-hint { margin: 6px 0 0; line-height: 1.7; overflow-wrap: anywhere; }
+#page-group-settings .field-empty { display: inline-block; line-height: 1.7; overflow-wrap: anywhere; }
+#page-group-settings .check-row { margin: 5px 14px 5px 0; }
+#page-group-settings .member-picker { flex-wrap: nowrap; max-height: 220px; gap: 6px; }
+#page-group-settings .member-option { align-items: flex-start; white-space: normal; overflow-wrap: anywhere; }
+#page-group-settings .member-option input { flex: 0 0 auto; }
+#page-group-settings .owner-row { flex-wrap: wrap; }
+#page-group-settings .owner-row .input { flex: 1; min-width: 140px; }
+.group-settings-member-picker { margin-top: 8px; }
+.group-settings-disabled { margin: 24px 0 0; padding: 18px; border: 1px dashed var(--line-strong); border-radius: var(--radius-sm); color: var(--ink-2); font-size: 13px; line-height: 1.8; }
+.group-settings-tabs { display: flex; gap: 24px; margin-top: 22px; border-bottom: 1px solid var(--line); }
+.group-settings-tabs button { padding: 10px 2px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--ink-2); font-size: 13px; }
+.group-settings-tabs button.is-active { border-bottom-color: var(--accent); color: var(--accent); font-weight: 600; }
+#page-group-settings [data-new-friend-tab-panel] > .feature-body { margin-top: 0; padding-top: 24px; border-top: 0; }
+.group-settings-subsection + .group-settings-subsection { margin-top: 28px; padding-top: 24px; border-top: 1px solid var(--line); }
+.group-settings-subsection h3 { margin: 0 0 20px; color: var(--ink); font-size: 14px; font-weight: 600; }
+.group-settings-section-hint { max-width: 800px; margin: -6px 0 18px; color: var(--ink-2); font-size: 12px; line-height: 1.8; }
+.group-settings-help { margin-top: 16px; color: var(--muted); font-size: 12px; }
+.group-settings-help summary { cursor: pointer; }
+.group-settings-help p { margin: 8px 0 0; line-height: 1.7; }
+.group-settings-error { margin: 0 0 20px; padding: 12px 14px; border: 1px solid #edc9c9; border-radius: var(--radius-sm); background: #fff7f7; color: #b53333; font-size: 13px; overflow-wrap: anywhere; }
+#page-group-settings [aria-invalid="true"] { border-color: #c43d3d; }
+#page-group-settings .new-friend-account { padding: 12px; }
+#page-group-settings .new-friend-account .column-row { flex-wrap: wrap; }
+#page-group-settings .new-friend-account strong { overflow-wrap: anywhere; }
+#page-group-settings .new-friend-records .table-wrap { max-width: 100%; }
+#page-group-settings .new-friend-records .account-table { min-width: 1100px; table-layout: fixed; }
+#page-group-settings .new-friend-records :is(th, td) { padding: 14px 12px; vertical-align: top; }
+#page-group-settings .new-friend-records th:first-child { width: 180px; }
+#page-group-settings .new-friend-records th:last-child { width: 150px; }
+#page-group-settings .new-friend-status { display: inline-flex; min-height: 24px; align-items: center; padding: 2px 6px; border-radius: 4px; background: var(--panel-soft); line-height: 1.5; }
+#page-group-settings .new-friend-status[data-tone="ok"] { background: var(--green-soft); }
+#page-group-settings .new-friend-status[data-tone="review"] { background: var(--amber-soft); }
+#page-group-settings .new-friend-status[data-tone="error"] { background: #fff0f0; }
+#page-group-settings .new-friend-records .new-friend-record-error { color: #b53333; }
+#page-group-settings .new-friend-pagination { flex-wrap: wrap; }
+@media (min-width: 1100px) {
+  #page-group-settings .field-row { grid-template-columns: 152px minmax(0, 1fr); }
+  #page-group-settings .field-row > label { padding-top: 8px; }
+}
+@media (max-width: 900px) {
+  .group-settings-open .manager-shell { grid-template-columns: minmax(0, 1fr); }
+  .group-settings-open .manager-sidebar { gap: 8px; padding: 10px 12px; border-right: 0; border-bottom: 1px solid var(--line); }
+  .group-settings-open .manager-nav { flex-direction: row; flex-wrap: wrap; }
+  .group-settings-open .sidebar-bottom { margin-top: 0; padding-top: 6px; }
+  .group-settings-open .topbar { padding: 10px 16px; flex-wrap: wrap; }
+  .group-settings-open .topbar-note { overflow-wrap: anywhere; }
+  .group-settings-open .admin-main { padding: 16px 16px 36px; }
+  .group-settings-toolbar { margin-top: -4px; }
+  .group-settings-layout { grid-template-columns: minmax(0, 1fr); gap: 16px; }
+  .group-settings-nav { position: static; flex-direction: row; flex-wrap: wrap; gap: 6px; padding: 12px; }
+  .group-settings-nav-title { width: 100%; margin: 0 2px 2px; }
+  .group-settings-nav-item { width: auto; min-height: 36px; gap: 8px; padding: 8px; border: 1px solid var(--line); }
+  .group-settings-nav-item.is-active { border-color: #c1d3f4; }
+  .group-settings-nav-note { width: 100%; margin: 6px 2px 0; padding-top: 8px; }
+  #page-group-settings .group-settings-panel { padding: 20px; }
+}
+@media (max-width: 600px) {
+  .group-settings-open .admin-main { padding: 12px 12px 28px; }
+  .group-settings-open .topbar { padding-right: 12px; padding-left: 12px; }
+  .group-settings-toolbar { gap: 8px; padding-bottom: 12px; }
+  .group-settings-heading .group-title { font-size: 17px; }
+  .group-settings-heading p { display: none; }
+  .group-settings-actions { width: 100%; align-items: stretch; gap: 6px; }
+  .group-settings-buttons { gap: 6px; }
+  .group-settings-buttons .btn { flex: 1 1 auto; justify-content: center; padding: 0 10px; }
+  .group-settings-nav { padding: 10px; }
+  .group-settings-nav-item { flex: 1 0 auto; justify-content: space-between; font-size: 12px; }
+  #page-group-settings .group-settings-panel { padding: 16px; }
+  #page-group-settings .feature-head h2 { font-size: 16px; }
+  #page-group-settings .feature-head .feature-warning { order: 4; width: 100%; }
+  #page-group-settings .column-row { flex-wrap: wrap; }
+  #page-group-settings .column-row .input { flex-basis: 100%; }
+  #page-group-settings .new-friend-account { padding: 10px; }
+}

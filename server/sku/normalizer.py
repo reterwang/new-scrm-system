@@ -30,10 +30,19 @@ REQUIRED_COLUMNS = ("品牌ID", "品牌名称", "型号ID", "型号名称")
 NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
 LETTER_RE = re.compile(r"[a-z]+")
 UNIT_RE = re.compile(r"英寸|寸|年份|年|inches|inch")
+CONDITION_RE = re.compile(
+    r"(?:(?:不要|不接受|排除|不选|非|至少|最多|不低于|不高于)\s*)?(?:成色\s*)?"
+    r"(?:小花靓|小花|大花|靓机|充新|全新|[1-9](?:\.[0-9])?成新|[1-9][0-9]?新)"
+    r"(?:\s*(?:以上|以下|以内|左右|起步|不限))?"
+)
 NUMERIC_PRODUCT_BRAND_RULE = (
-    "业务默认：识别到的产品描述只有数字时（如13、14），若上下文未明确其他品牌，默认品牌为苹果，"
-    "保留原数字型号，不擅选Pro/Plus/Max等版本；预算、数量、容量和订单号中的数字不适用。"
-    "原文或上下文明确排除苹果时不适用。"
+    "纯数字只能作为待核对的型号线索，不能单凭数字默认苹果。"
+    "只有本次目录candidates中确实存在苹果对应型号、型号中的完整数字与原数字一致时，才可优先苹果；"
+    "例如18可在目录存在iPhone 18系列对应型号时理解为苹果，但1111不能借iPhone 11或18当作苹果1111。"
+    "未明示品牌且没有对应目录证据时保留原数字，品牌留空，不生成苹果、iPhone或目录中不存在的型号。"
+    "理解阶段尚未查型号目录时，纯数字的model_queries只保留原数字、brand_hints留空。"
+    "不得增删、拆分数字或擅选Pro/Plus/Max等版本；预算、数量、容量和订单号中的数字不适用。"
+    "原文明确其他品牌或排除苹果时不适用苹果偏好。"
     "问候、确认、感谢、催促或客服往来文字不能作为跳过产品识别的理由；必须扫描整批原文，提取其中实际出现的型号及属性。"
     "混合文字或产品请求中的数字都照常识别；只有整句去除首尾空白后恰为1（含全角１）时，才按单独确认信号跳过SKU补全。")
 AMBIGUOUS_PRODUCT_BRAND_RULE = (
@@ -48,6 +57,27 @@ AMBIGUOUS_PRODUCT_BRAND_RULE = (
 def compact(value: object) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).casefold()
     return "".join(char for char in text if char.isalnum())
+
+
+def _numeric_model_token(value: str) -> str:
+    text = unicodedata.normalize("NFKC", value).strip()
+    return text if re.fullmatch(r"[0-9]+", text) else ""
+
+
+def _condition_identity(value: str) -> bool:
+    """Only whole condition expressions conflict with a product identity."""
+    return bool(CONDITION_RE.fullmatch(unicodedata.normalize("NFKC", value).strip()))
+
+
+def _condition_only(text: str) -> bool:
+    """Recover a condition-only request, without guessing any missing identity."""
+    text = unicodedata.normalize("NFKC", text)
+    if not CONDITION_RE.search(text):
+        return False
+    remainder = re.sub(r"[\s，,。.!！?？;；、/]+", "", CONDITION_RE.sub("", text))
+    return bool(re.fullmatch(
+        r"(?:我?(?:想要|要)|求购|找)?(?:一些|一点|[一二两三四五六七八九十百零0-9.]+"
+        r"(?:斤|公斤|千克|克|kg|g|台|部|个|件))?(?:的)?", remainder, re.I))
 
 
 def cell_text(value: object) -> str:
@@ -697,9 +727,13 @@ class ChatCompletionClient:
             "整句仅有数字时也照常检查数字是否为型号，不能单凭文字像收到或确认就返回空mentions。"
             "只有检查整批文字后确认没有任何产品、品牌、型号或商品属性描述，才返回{\"mentions\":[]}；不能把预算、订单号或泛业务词单独误作型号。"
             f"{NUMERIC_PRODUCT_BRAND_RULE}{AMBIGUOUS_PRODUCT_BRAND_RULE}"
-            "符合纯数字默认或多品牌偏好时brand_hints填写[\"苹果\"]，source仍保留原文。"
+            "纯数字不预填苹果品牌，model_queries原数字不改、brand_hints为空；非纯数字符合多品牌偏好时可填写[\"苹果\"]作为检索假设，source仍保留原文。"
             "识别口语、同音错字、子品牌、英文粘连，并给出少量合理的型号检索表达；允许纠正品牌与型号拼写。"
-            "型号检索表达保留代数和Pro/Plus/Max/mini/SE等版本，去掉颜色、容量、购买渠道、预算和台数。"
+            "型号检索表达保留代数和Pro/Plus/Max/mini/SE等版本，去掉颜色、容量、购买渠道、预算和数量。"
+            "成色与商品身份分开：小花、大花、小花靓、靓机、充新、9成新、95新等是成色属性或附加条件，不能当作品牌或型号。"
+            "只有成色等商品属性、没有品牌型号的找货描述也必须返回mention，model_queries和brand_hints可以为空，不强制拿source作型号检索。"
+            "例如‘我要一斤小花靓’和‘想要一些小花靓’都保留商品描述，小花靓放attributes，一斤放constraints，品牌型号线索留空；不要返回空mentions。"
+            "数量和单位原样保留，不因手机业务把一斤改成一台，也不换算或补充500g。"
             "把用户表达的颜色简称、单独存储、运行内存+存储、网络版本等分到对应商品attributes，值保持原文含义；不臆造缺失属性。"
             "同一产品明确列出多个可接受容量时，即使只用空格并列、没有‘或’字，也在attributes中逐容量分别输出，name均为容量、polarity均为equal；保留共享要求，不当作多个型号或要求目录存在组合容量。"
             "运行内存+存储是一个容量组合；否定、范围、不限不展开为肯定容量，不从目录补出用户未列出的选项。"
@@ -727,6 +761,10 @@ class ChatCompletionClient:
             "references按原文商品分别组织，包含第一次理解的检索线索和candidates；线索是推测，原文和实际商品知识为依据。"
             "mentions逐商品与references.id对应，source原样使用该商品的原文产品片段；每项normalized_text只写该商品补全后的产品描述，不能重复整批文本、问候、闲聊或其他商品。"
             "先判断对应品牌和型号，再理解该型号的attributes；不同candidate_id表示独立型号或版本，禁止把它们属性合并为虚构商品。"
+            "商品身份与成色分开：小花、大花、小花靓、靓机、充新、9成新、95新等通常是成色属性或附加条件，不能把成色填进brand、model或品牌名称、型号名称fields；目录真实品牌型号同名且有对应候选证据时除外。"
+            "只有属性而无品牌型号仍必须保留该mention，未知brand/model留空，不编造身份或从无关候选推断。无法归入目录属性的成色写入other_description，不新增属性列。"
+            "例如‘我要一斤小花靓’：没有其他身份依据时brand/model为空，other_description保留‘一斤，小花靓’；‘不要小花靓’‘95新以上’保持完整否定或范围条件，不能写成肯定成色。"
+            "数量与单位照原文保留，包括一斤等不常见单位；不改成一台、不换算、不补充500g。"
             "属性缺失表示目录未提供，不等于该版本不支持，不能借另一个版本的属性填入，也不能仅因缺字段排除该版本。"
             "对用户已表达的颜色简称、近义词、错字，结合该型号颜色列表选最合理的标准值。"
             "特别注意宽泛词不等于某个具体修饰值：当多个目录颜色都含同一原文色系词，且没有词语指定具体色调时，应保留色系词，不能默认第一个、最常见或厂商默认色。"
@@ -737,7 +775,7 @@ class ChatCompletionClient:
             "输出简洁自然的商品描述，型号可规范空格及明显错词；不要为了凑齐字段堆砌类目系列或目录型号中的年份尺寸。"
             "品牌补实际所属品牌，原文已有不重复。多商品逐项处理，颜色容量等不串用。"
             f"{NUMERIC_PRODUCT_BRAND_RULE}{AMBIGUOUS_PRODUCT_BRAND_RULE}"
-            "符合纯数字默认或多品牌偏好时，商品补全文本、brand与fields中的品牌名称都使用苹果；原文片段source不改写。"
+            "只有本次candidates确实支持苹果对应型号且未被原文排除时，才在补全文本、brand与fields中的品牌名称使用苹果；brand_hints或模型改写的型号都不是目录证据。原文片段source不改写。"
             "应用苹果品牌偏好后，型号属性仅参考苹果对应候选，不混用其他品牌的型号、颜色或容量。"
             "未表达的颜色、容量、渠道等可选条件不擅选；‘不限’‘不要’‘至少’‘或者’和数量预算照原意保留，不当成肯定等值或容量。"
             "为求购表提供结构化字段：每个mentions填写brand、model、category（只能手机/平板/空），fields列出已确定的品牌名称、型号名称及用户表达的属性标准值。"

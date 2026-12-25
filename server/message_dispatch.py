@@ -11,7 +11,7 @@ from typing import Any
 from .db import Database, now_ts
 from .runtime_paths import active_task, active_work
 
-FEATURES = ("ai", "sku", "notify", "join_guide")
+FEATURES = ("ai", "sku", "notify", "join_guide", "new_friend")
 
 logger = logging.getLogger("qimu.message_dispatch")
 
@@ -62,7 +62,7 @@ def _snapshot(message: dict[str, Any]) -> str:
 
 
 def enqueue(connection: sqlite3.Connection, message: dict[str, Any]) -> None:
-    """在消息插入的同一事务内登记四项任务，重复回调不会重新登记。"""
+    """在消息插入的同一事务内登记各项任务，重复回调不会重新登记。"""
     if message.get("direction") != "in" or not str(message.get("message_id") or "").strip():
         return
     snapshot = _snapshot(message)
@@ -85,6 +85,8 @@ def _call_hook(feature: str, db: Database, message: dict[str, Any]) -> None:
         from .notify_flow import on_new_message
     elif feature == "join_guide":
         from .join_guide import on_new_message
+    elif feature == "new_friend":
+        from .new_friend_flow import on_new_message
     else:
         raise ValueError(f"Unknown message dispatch feature: {feature}")
     on_new_message(db, message)

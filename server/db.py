@@ -97,6 +97,11 @@ class Database:
                 columns = [row["name"] for row in connection.execute(f"PRAGMA table_info({table})")]
                 if column not in columns:
                     connection.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+                    if table == "accounts" and column == "last_message_received_at":
+                        connection.execute(
+                            "UPDATE accounts SET last_message_received_at = "
+                            "(SELECT MAX(received_at) FROM messages WHERE account_id = CAST(accounts.id AS TEXT) "
+                            "AND event_type IN (11041,11042,11043,11044,11045))")
             # 白名单从「每个分组一份」改成了所有分组共用的名单，旧的按分组存储的表不再使用
             connection.execute("DROP TABLE IF EXISTS whitelists")
 
@@ -120,7 +125,13 @@ NEW_COLUMNS = [
     ("workspaces", "settings", "TEXT"),
     ("accounts", "http_port", "INTEGER"),
     ("accounts", "hide_group_unread", "INTEGER"),
+    ("accounts", "avatar_alias", "TEXT"),
+    ("accounts", "login_status_override", "INTEGER"),
+    ("accounts", "login_status_marked_at", "INTEGER"),
+    ("accounts", "last_message_received_at", "INTEGER"),
     ("messages", "image_file", "TEXT"),
+    ("messages", "audio_file", "TEXT"),
+    ("messages", "video_file", "TEXT"),
     ("messages", "mentions", "TEXT"),
     ("conversations", "suggestion_status", "TEXT"),
     ("conversations", "suggestion", "TEXT"),
@@ -140,6 +151,10 @@ NEW_COLUMNS = [
     ("join_guide_sends", "payload", "TEXT NOT NULL DEFAULT ''"),
     ("join_guide_sends", "state", "TEXT NOT NULL DEFAULT 'legacy'"),
     ("join_guide_sends", "error", "TEXT NOT NULL DEFAULT ''"),
+    ("ai_reply_operations", "workspace_id", "INTEGER NOT NULL DEFAULT 0"),
+    ("ai_reply_operations", "ai_available_at_send", "INTEGER NOT NULL DEFAULT 0"),
+    ("ai_reply_operations", "ai_record_id", "TEXT NOT NULL DEFAULT ''"),
+    ("ai_reply_operations", "adoption_status", "TEXT NOT NULL DEFAULT ''"),
 ]
 
 

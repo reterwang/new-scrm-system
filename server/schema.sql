@@ -17,8 +17,15 @@ CREATE TABLE IF NOT EXISTS accounts (
     user_id TEXT,
     username TEXT,
     corp_name TEXT,
+    -- 仅用于工作台账号头像，不替换企微名称
+    avatar_alias TEXT,
     http_port INTEGER,
     logged_in INTEGER NOT NULL DEFAULT 1,
+    -- 保留旧版人工标记字段以兼容历史数据，不再参与登录状态判断
+    login_status_override INTEGER,
+    login_status_marked_at INTEGER,
+    -- 本系统最后一次收到真实聊天回调的时间，不使用微灵登录查询时间
+    last_message_received_at INTEGER,
     hide_group_unread INTEGER,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
@@ -125,6 +132,10 @@ CREATE TABLE IF NOT EXISTS messages (
     raw_json TEXT NOT NULL,
     -- 客户发来的图片下载后存成的文件名，放在 data/media 目录
     image_file TEXT,
+    -- 客户发来的语音下载后存成的文件名，放在 data/media 目录
+    audio_file TEXT,
+    -- 客户发来的视频下载后存成的文件名，放在 data/media 目录
+    video_file TEXT,
     -- 群聊消息里 @ 的成员 ID 列表（JSON 数组）
     mentions TEXT,
     created_at INTEGER NOT NULL,
@@ -305,3 +316,269 @@ CREATE TABLE IF NOT EXISTS general_settings (
     value TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+
+-- 账号状态提醒：观察基线和待发提醒独立保存，页面未打开时仍检测状态变化。
+CREATE TABLE IF NOT EXISTS account_status_state (
+    account_id INTEGER PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+    status TEXT NOT NULL,
+    changed_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_status_alerts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    from_status TEXT NOT NULL,
+    to_status TEXT NOT NULL,
+    changed_at INTEGER NOT NULL,
+    bot_asset_id INTEGER NOT NULL,
+    chat_id TEXT NOT NULL,
+    mention_id TEXT NOT NULL DEFAULT '',
+    content TEXT NOT NULL,
+    request_id TEXT NOT NULL UNIQUE,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    message_id TEXT NOT NULL DEFAULT '',
+    error TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_account_status_alerts_pending
+    ON account_status_alerts(status, next_attempt_at, id);
+
+-- 新好友流程：通知、客户回复与每一步外发分别保存，重启后按进度恢复。
+CREATE TABLE IF NOT EXISTS new_friend_sessions (
+    session_key TEXT PRIMARY KEY,
+    workspace_id INTEGER NOT NULL,
+    conversation_id TEXT NOT NULL,
+    wecom_conversation_id TEXT NOT NULL,
+    account_id INTEGER NOT NULL,
+    self_user_id TEXT NOT NULL,
+    peer_id TEXT NOT NULL,
+    client_id INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    phase TEXT NOT NULL DEFAULT 'initial',
+    revision INTEGER NOT NULL DEFAULT 0,
+    plan_revision INTEGER,
+    state_json TEXT NOT NULL,
+    config_json TEXT NOT NULL,
+    ready_at REAL NOT NULL,
+    due_at REAL,
+    owner TEXT,
+    lease_until REAL,
+    model_attempts INTEGER NOT NULL DEFAULT 0,
+    error TEXT,
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_new_friend_ready ON new_friend_sessions(status,ready_at,due_at);
+CREATE INDEX IF NOT EXISTS idx_new_friend_workspace ON new_friend_sessions(workspace_id,created_at);
+CREATE TABLE IF NOT EXISTS new_friend_inputs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key TEXT NOT NULL,
+    message_id TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    created_at REAL NOT NULL,
+    UNIQUE(session_key,message_id),
+    FOREIGN KEY(session_key) REFERENCES new_friend_sessions(session_key)
+);
+CREATE TABLE IF NOT EXISTS new_friend_sends (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    content TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    request_json TEXT,
+    result_json TEXT,
+    created_at REAL NOT NULL,
+    sent_at REAL,
+    error TEXT,
+    FOREIGN KEY(session_key) REFERENCES new_friend_sessions(session_key)
+);
+CREATE INDEX IF NOT EXISTS idx_new_friend_send ON new_friend_sends(session_key,status,id);
+
+-- 客户表的建联和建群回填分别排队，写入结果不确定时先回查。
+CREATE TABLE IF NOT EXISTS new_friend_table_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key TEXT NOT NULL, source_created_at REAL NOT NULL,
+    workspace_id INTEGER NOT NULL, account_id INTEGER NOT NULL, peer_id TEXT NOT NULL,
+    event_seq INTEGER NOT NULL, stage TEXT NOT NULL,
+    binding_json TEXT NOT NULL, fields_json TEXT NOT NULL, target_key TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending', record_id TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at REAL NOT NULL DEFAULT 0,
+    claim_token TEXT NOT NULL DEFAULT '', last_error TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL, updated_at REAL NOT NULL,
+    UNIQUE(session_key, source_created_at, event_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_new_friend_table_due
+    ON new_friend_table_outbox(status, next_attempt_at, id);
+CREATE INDEX IF NOT EXISTS idx_new_friend_table_customer
+    ON new_friend_table_outbox(target_key, peer_id, id);
+
+-- 新好友每轮正常结束登记一次结果卡，通知重试与对话、建群流程分开。
+CREATE TABLE IF NOT EXISTS new_friend_result_notifications (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_key TEXT NOT NULL,
+    source_created_at REAL NOT NULL,
+    workspace_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    bot_asset_id INTEGER NOT NULL DEFAULT 0,
+    bot_app_id TEXT NOT NULL DEFAULT '',
+    chat_id TEXT NOT NULL DEFAULT '',
+    card_json TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    first_attempt_at REAL,
+    error TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(session_key, source_created_at)
+);
+CREATE INDEX IF NOT EXISTS idx_new_friend_result_ready
+    ON new_friend_result_notifications(status, next_attempt_at, id);
+
+-- AI 建议使用记录：仅新登记的私聊消息，快照和发送结果独立于当前建议 UI。
+CREATE TABLE IF NOT EXISTS ai_reply_records (
+    record_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    cid TEXT NOT NULL,
+    source_message_id TEXT NOT NULL,
+    row_id INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    registered_at INTEGER NOT NULL,
+    customer_id TEXT NOT NULL DEFAULT '',
+    nickname TEXT NOT NULL DEFAULT '',
+    question TEXT NOT NULL DEFAULT '',
+    context TEXT NOT NULL DEFAULT '[]',
+    original_text TEXT NOT NULL DEFAULT '',
+    original_images TEXT NOT NULL DEFAULT '[]',
+    original_mentions TEXT NOT NULL DEFAULT '[]',
+    original_complete INTEGER NOT NULL DEFAULT 1,
+    status TEXT NOT NULL DEFAULT 'generating',
+    actual_text TEXT NOT NULL DEFAULT '',
+    actual_images TEXT NOT NULL DEFAULT '[]',
+    trace_id TEXT NOT NULL DEFAULT '',
+    event_id TEXT NOT NULL DEFAULT '',
+    runtime_url TEXT NOT NULL DEFAULT '',
+    runtime_scope TEXT NOT NULL DEFAULT '{}',
+    request_captured INTEGER NOT NULL DEFAULT 0,
+    generated_at INTEGER,
+    shown_at INTEGER,
+    filled_at INTEGER,
+    edited_at INTEGER,
+    superseded INTEGER NOT NULL DEFAULT 0,
+    feedback_sequence INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    adopted_operation_id TEXT NOT NULL DEFAULT '',
+    UNIQUE(cid, source_message_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reply_records_account_time
+    ON ai_reply_records(account_id, created_at, row_id);
+CREATE INDEX IF NOT EXISTS idx_ai_reply_records_conversation
+    ON ai_reply_records(cid, row_id);
+
+-- 工作台发送操作先登记后外发；new/sending/sent/failed/partial/unknown。
+CREATE TABLE IF NOT EXISTS ai_reply_operations (
+    operation_id TEXT PRIMARY KEY,
+    account_id TEXT NOT NULL,
+    cid TEXT NOT NULL,
+    record_id TEXT NOT NULL DEFAULT '',
+    target_record_id TEXT NOT NULL DEFAULT '',
+    inbound_row_id INTEGER NOT NULL DEFAULT 0,
+    after_row_id INTEGER NOT NULL DEFAULT 0,
+    -- 日报以发送时的分组和建议可用性为准，迟到生成不回填统计资格。
+    workspace_id INTEGER NOT NULL DEFAULT 0,
+    ai_available_at_send INTEGER NOT NULL DEFAULT 0,
+    ai_record_id TEXT NOT NULL DEFAULT '',
+    adoption_status TEXT NOT NULL DEFAULT '',
+    text TEXT NOT NULL DEFAULT '',
+    files TEXT NOT NULL DEFAULT '[]',
+    mentions TEXT NOT NULL DEFAULT '[]',
+    sent_text INTEGER NOT NULL DEFAULT 0,
+    sent_files TEXT NOT NULL DEFAULT '[]',
+    message_ids TEXT NOT NULL DEFAULT '[]',
+    state TEXT NOT NULL DEFAULT 'new',
+    error TEXT NOT NULL DEFAULT '',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    owner TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    updated_at INTEGER NOT NULL,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reply_operations_conversation
+    ON ai_reply_operations(cid, created_at);
+
+-- 本地消息行号保持回显关联；每条已发消息只属于一次操作，不靠相似内容推断采用。
+CREATE TABLE IF NOT EXISTS ai_reply_outbound (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    cid TEXT NOT NULL,
+    record_id TEXT NOT NULL DEFAULT '',
+    operation_id TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL,
+    message_row_id INTEGER,
+    local_message_id TEXT NOT NULL DEFAULT '',
+    echo_message_id TEXT NOT NULL DEFAULT '',
+    inbound_row_id INTEGER NOT NULL DEFAULT 0,
+    after_row_id INTEGER NOT NULL DEFAULT 0,
+    text TEXT NOT NULL DEFAULT '',
+    image_file TEXT NOT NULL DEFAULT '',
+    message_type TEXT NOT NULL DEFAULT 'text',
+    mentions TEXT NOT NULL DEFAULT '[]',
+    send_time INTEGER NOT NULL,
+    created_at INTEGER NOT NULL,
+    UNIQUE(cid, message_id),
+    UNIQUE(cid, message_row_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reply_outbound_operation
+    ON ai_reply_outbound(operation_id, id);
+CREATE INDEX IF NOT EXISTS idx_ai_reply_outbound_scope
+    ON ai_reply_outbound(cid, inbound_row_id, after_row_id);
+
+-- Payload 和目标地址在入队时冻结；同一记录严格按 sequence 发送，重试复用 feedback_id。
+CREATE TABLE IF NOT EXISTS ai_reply_feedback_outbox (
+    feedback_id TEXT PRIMARY KEY,
+    record_id TEXT NOT NULL REFERENCES ai_reply_records(record_id),
+    sequence INTEGER NOT NULL,
+    event_key TEXT NOT NULL,
+    runtime_url TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    state TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL DEFAULT 0,
+    error TEXT NOT NULL DEFAULT '',
+    created_at INTEGER NOT NULL,
+    sent_at INTEGER,
+    UNIQUE(record_id, sequence),
+    UNIQUE(record_id, event_key)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_reply_feedback_ready
+    ON ai_reply_feedback_outbox(state, next_attempt_at, created_at);
+
+-- 每分组每天一份采用率日报，内容和通知目标在登记时冻结。
+CREATE TABLE IF NOT EXISTS ai_usage_report_outbox (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    workspace_id INTEGER NOT NULL,
+    workspace_name TEXT NOT NULL,
+    report_date TEXT NOT NULL,
+    report_time TEXT NOT NULL DEFAULT '09:00',
+    bot_asset_id INTEGER NOT NULL DEFAULT 0,
+    bot_app_id TEXT NOT NULL DEFAULT '',
+    chat_id TEXT NOT NULL DEFAULT '',
+    chat_name TEXT NOT NULL DEFAULT '',
+    stats_json TEXT NOT NULL,
+    card_json TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'pending',
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at REAL NOT NULL DEFAULT 0,
+    first_attempt_at REAL,
+    error TEXT NOT NULL DEFAULT '',
+    message_id TEXT NOT NULL DEFAULT '',
+    created_at REAL NOT NULL,
+    updated_at REAL NOT NULL,
+    UNIQUE(workspace_id,report_date)
+);
+CREATE INDEX IF NOT EXISTS idx_ai_usage_report_ready
+    ON ai_usage_report_outbox(status,next_attempt_at,id);

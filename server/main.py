@@ -20,7 +20,8 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Res
 from fastapi.staticfiles import StaticFiles
 
 from . import ai_runtime as ai
-from . import api, assets_api, chat_api, join_guide, message_dispatch, notify_flow, quick_input_api, sku_flow, table_send, wecom, whitelist, whitelist_api
+from . import account_status_notifications, ai_usage_report, api, assets_api, chat_api, join_guide, message_dispatch, new_friend_api, new_friend_flow, new_friend_notify, new_friend_sync, notify_flow, quick_input_api, sku_flow, table_send, wecom, whitelist, whitelist_api
+from .ai_runtime import ai_reply_usage
 from .secrets import SecretStore
 from .db import Database
 from .runtime_paths import (
@@ -46,13 +47,19 @@ _instance_lock = None
 
 def initialize_active_backend():
     app.state.db.initialize(CODE_DIR / "server" / "schema.sql")
+    account_status_notifications.recover(app.state.db)
+    ai_usage_report.recover(app.state.db)
     quick_input_api.migrate_from_settings(app.state.db)
     assets_api.import_table_assets(app.state.db)
     sku_flow.recover(app.state.db)
     table_send.recover(app.state.db)
     notify_flow.recover(app.state.db)
     join_guide.recover(app.state.db)
+    new_friend_flow.recover(app.state.db)
+    new_friend_sync.recover(app.state.db)
+    new_friend_notify.recover(app.state.db)
     ai.recover(app.state.db)
+    wecom.convert_saved_silk_audio(app.state.db)
     logger.info("当前生效后端已就绪：%s", app.state.db.path)
 
 
@@ -75,8 +82,15 @@ async def lifespan(app: FastAPI):
     sku_flow.on_start(app.state.db, app.state.secrets)
     table_send.on_start(app.state.db, app.state.secrets)
     notify_flow.on_start(app.state.db, app.state.secrets)
+    account_status_notifications.on_start(app.state.db, app.state.secrets)
+    ai_usage_report.on_start(app.state.db, app.state.secrets)
     join_guide.on_start(app.state.db)
+    new_friend_flow.on_start(app.state.db, app.state.secrets)
+    new_friend_sync.on_start(app.state.db, app.state.secrets)
+    new_friend_notify.on_start(app.state.db, app.state.secrets)
     ai.on_start(app.state.db)
+    if ai_reply_usage is not None:
+        ai_reply_usage.on_start(app.state.db)
     message_dispatch.start(app.state.db)
     threading.Thread(target=wecom.backfill_group_names, args=(app.state.db,), daemon=True,
                      name="group-names").start()
@@ -196,16 +210,29 @@ def store_callback(event, client_ip):
     wecom.ensure_node(db, client_ip)
     account_id = wecom.ensure_account(db, client_ip, client_id, reported_user_id=reported_user_id)
 
+    # 完整添加通知既登记独立流程，也作为系统提示展示；两者在同一可重入事务中提交。
+    # 不走 store_message 的 BEGIN IMMEDIATE，也不登记普通聊天的自动功能。
+    notice = wecom.extract_new_friend_notice(event, client_ip)
+    if notice is not None:
+        with db.transaction():
+            new_friend_flow.on_system_event(db, event, account_id)
+            wecom.store_new_friend_notice(db, notice, account_id)
+        return PlainTextResponse("ok")
+    if new_friend_flow.on_system_event(db, event, account_id):
+        return PlainTextResponse("ok")
     message = wecom.extract_message(event, client_ip)
     if message is None:
         # 系统消息：只用于登记账号，不进入聊天记录
         return PlainTextResponse("ok")
 
+    wecom.record_message_received(db, account_id)
     stored = wecom.store_message(db, message, account_id, client_ip)
     logger.info("收到消息 account=%s conversation=%s stored=%s type=%s",
                 account_id, message["conversation_id"], stored, message["message_type"])
     # 每项功能的登记由持久任务分发，消息去重后仍可补做未完成登记。
     # 后台轮询独立恢复，提交回调只用于尽快处理本条消息。
+    if ai_reply_usage is not None and message["direction"] == "out" and (stored or message.get("outbound_echo")):
+        ai_reply_usage.observe_outbound(db, message)
     if stored:
         message_dispatch.process_message(db, message["message_row_id"])
     return PlainTextResponse("ok")
@@ -235,7 +262,7 @@ def protect_writes(router):
         route.endpoint = guarded
 
 
-for router in (api.router, assets_api.router, chat_api.router, whitelist_api.router, quick_input_api.router):
+for router in (api.router, account_status_notifications.router, assets_api.router, chat_api.router, new_friend_api.router, whitelist_api.router, quick_input_api.router):
     protect_writes(router)
     app.include_router(router)
 # 客户发来的图片和 AI 回复的图片都放在 data/media，通过 /media 访问
@@ -268,11 +295,27 @@ class NoCacheStaticFiles(StaticFiles):
             html = html.replace('"./icons.svg"', f'"./icons.svg?v={stamp}"')
             html = html.replace('"./styles.css"', f'"./styles.css?v={stamp}"')
             html = html.replace('"./manager.js"', f'"./manager.js?v={stamp}"')
+            html = html.replace('"./account-status-notifications.js"', f'"./account-status-notifications.js?v={stamp}"')
             html = html.replace('"./settings.js"', f'"./settings.js?v={stamp}"')
             html = html.replace('"./app.js"', f'"./app.js?v={stamp}"')
             return HTMLResponse(html, status_code=response.status_code, headers={"Cache-Control": "no-store"})
         return response
 
 
-app.mount("/media", StaticFiles(directory=MEDIA_DIR), name="media")
+class MediaStaticFiles(StaticFiles):
+    """媒体文件禁用缓存，并给浏览器提供正确的音频类型。"""
+
+    MEDIA_TYPES = {".silk": "audio/silk", ".amr": "audio/amr"}
+
+    def file_response(self, *args, **kwargs):
+        response = super().file_response(*args, **kwargs)
+        response.headers["Cache-Control"] = "no-store"
+        suffix = Path(args[0]).suffix.lower()
+        if suffix in self.MEDIA_TYPES:
+            response.media_type = self.MEDIA_TYPES[suffix]
+            response.headers["content-type"] = self.MEDIA_TYPES[suffix]
+        return response
+
+
+app.mount("/media", MediaStaticFiles(directory=MEDIA_DIR), name="media")
 app.mount("/", NoCacheStaticFiles(directory=STATIC_DIR, html=True), name="static")

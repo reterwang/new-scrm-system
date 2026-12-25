@@ -21,6 +21,12 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   let currentWorkspaceId = null;
   // 当前页面上的分组设置，点保存才生效
   let draft = null;
+  let activeSettingsPanel = "whitelist";
+  let activeNewFriendTab = "config";
+  let workspaceSettingsRequest = 0;
+  let draftRevision = 0;
+  let settingsSaving = false;
+  let settingsError = null;
   let editingAssetId = null;
   let toastTimer;
   const accountName = (account) => account.username || account.corpName || `账号 ${account.id}`;
@@ -54,6 +60,11 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   async function loadAssets() {
     assets = (await api("/api/assets")).items;
     renderAssets();
+    if (draft && $("page-group-settings").hidden === false) {
+      const suggested = draft.settingNewFriend && suggestNewFriendAssets();
+      refreshSettingsAssetControls();
+      if (suggested) markDirty();
+    }
   }
 
   function assetCard(asset) {
@@ -173,27 +184,57 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   const SCOPE_OPTIONS = [["private", "私聊"], ["allGroups", "全部群聊"], ["whitelistGroups", "白名单的群聊"]];
 
   const FEATURES = [
-    { key: "settingAi", title: "AI 建议回复", desc: "客户发来消息后生成回复建议，由客服决定是否发送。地址在「通用设置」里配置。", scope: "aiScope" },
-    { key: "settingSku", title: "SKU 补全", desc: "客户连续发来的消息先合在一起（等 15 秒没有新消息），识别里面的产品并补全品牌、型号和属性，写入求购表，再往飞书通知群发提醒。不会回复客户，也不改动客户的原话。", assetKey: "skuAsset", kind: "ai", extra: "sku", scope: "skuScope" },
-    { key: "settingNotify", title: "消息群提醒", desc: "客户发来消息后，把消息发到飞书群并 @ 相关同事，提醒他们去工作台查看。不会回复客户。客户连续发来的消息会合成一张卡片（等 15 秒没有新消息）。SKU 补全之后的提醒是另一个功能，在「SKU 补全」里设置。", assetKey: "notifyAsset", kind: "feishu", extra: "notify", scope: "notifyScope" },
-    { key: "settingTableSendFree", title: "自由市场读表发消息", desc: "每隔 20 秒读取挑货记录表，把日期是今天、还没发送的记录用企微发出去：先发文字，再按顺序发图片，全部发完后把表里的「是否已发送」改成「是」。表里没有发送人，由这个分组里在目标群里的账号发送。", extra: "tableSendFree" },
-    { key: "settingJoinGuide", title: "进群指引", desc: "私聊里，我方发过包含「欢迎语关键词」的消息后，客户再说到「进群关键词」，就自动按顺序发两张图片（进群申请指引、资源顾问的企微码），不带文字。每段咨询只发一次。不经过 AI。", extra: "joinGuide" },
-    { key: "settingTableSendService", title: "客服读表发消息", desc: "每隔 20 秒读取客服发消息表，把日期是今天、到了设定时间、还没发送的记录用企微发出去。表里「发送方ID」填的是哪个账号，就由哪个账号发送。发送失败时把原因写进表里的「错误信息」，清空后会重新发送。", extra: "tableSendService" },
+    { panel: "ai", key: "settingAi", title: "AI 建议回复", desc: "客户发来消息后生成回复建议，由客服决定是否发送。地址在「通用设置」里配置。", scope: "aiScope" },
+    { panel: "sku", key: "settingSku", title: "SKU 补全", desc: "客户连续发来的消息先合在一起（等 15 秒没有新消息），识别里面的产品并补全品牌、型号和属性，写入求购表，再往飞书通知群发提醒。不会回复客户，也不改动客户的原话。", assetKey: "skuAsset", kind: "ai", extra: "sku", scope: "skuScope" },
+    { panel: "notify", key: "settingNotify", title: "消息群提醒", desc: "客户发来消息后，把消息发到飞书群并 @ 相关同事，提醒他们去工作台查看。不会回复客户。客户连续发来的消息会合成一张卡片（等 15 秒没有新消息）。SKU 补全之后的提醒是另一个功能，在「SKU 补全」里设置。", assetKey: "notifyAsset", kind: "feishu", extra: "notify", scope: "notifyScope" },
+    { panel: "new-friend", key: "settingNewFriend", title: "新好友自动建群", desc: "开启并保存后，系统会按既定流程与新好友沟通、按需建群并同步客户表；建群后的入群招呼语可在下方编辑。", assetKey: "newFriendAsset", kind: "ai", extra: "newFriend", wide: true },
+    { panel: "table-free", key: "settingTableSendFree", title: "自由市场读表发消息", desc: "每隔 20 秒读取挑货记录表，把日期是今天、还没发送的记录用企微发出去：先发文字，再按顺序发图片，全部发完后把表里的「是否已发送」改成「是」。表里没有发送人，由这个分组里在目标群里的账号发送。", extra: "tableSendFree" },
+    { panel: "join-guide", key: "settingJoinGuide", title: "进群指引", desc: "私聊里，我方发过包含「欢迎语关键词」的消息后，客户再说到「进群关键词」，就自动按顺序发两张图片（进群申请指引、资源顾问的企微码），不带文字。每段咨询只发一次。不经过 AI。", extra: "joinGuide" },
+    { panel: "table-service", key: "settingTableSendService", title: "客服读表发消息", desc: "每隔 20 秒读取客服发消息表，把日期是今天、到了设定时间、还没发送的记录用企微发出去。表里「发送方ID」填的是哪个账号，就由哪个账号发送。发送失败时把原因写进表里的「错误信息」，清空后会重新发送。", extra: "tableSendService" },
+  ];
+
+  const SETTINGS_PANELS = [
+    { panel: "whitelist", title: "白名单" }, ...FEATURES,
+    { panel: "quick-inputs", title: "快捷输入" },
   ];
 
   const toggleHtml = (key, title, desc, on, warning = "") => `
     <div class="feature-head">
-      <h2>${escapeHtml(title)}</h2>
-      ${warning ? `<span class="feature-warning">${icon("info")}${escapeHtml(warning)}</span>` : ""}
-      ${desc ? `<button class="help-dot" type="button" aria-label="${escapeHtml(title)}说明" title="${escapeHtml(desc)}">?</button>` : ""}
+      <h2 id="heading_${key}">${escapeHtml(title)}</h2>
+      <span class="feature-warning" data-group-settings-warning="${key}" ${warning ? "" : "hidden"}>${escapeHtml(warning)}</span>
+      <span class="group-settings-feature-state">${on ? "已启用" : "未启用"}</span>
       <button class="toggle ${on ? "is-on" : ""}" id="toggle_${key}" type="button" role="switch" aria-checked="${on}" aria-label="${escapeHtml(title)}" data-toggle="${key}"></button>
-    </div>`;
+    </div>
+    <p class="feature-desc">${escapeHtml(desc)}</p>`;
+
+  // 只在被替换区块确实包含焦点时恢复；异步更新其他区块不碰正在输入的控件。
+  function replaceSettingsBlock(box, html) {
+    if (!box) return;
+    const focused = box.contains(document.activeElement) ? document.activeElement : null;
+    const identity = focused ? Array.from(focused.attributes).filter((attr) => attr.name === "id" || attr.name.startsWith("data-")).map((attr) => [attr.name, attr.value]) : [];
+    const selection = focused && typeof focused.selectionStart === "number" ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
+    const scrolls = Array.from(box.querySelectorAll(".member-picker, .table-wrap")).map((node) => [node.scrollTop, node.scrollLeft]);
+    const template = document.createElement("template");
+    template.innerHTML = html.trim();
+    const replacement = template.content.firstElementChild;
+    box.replaceWith(replacement);
+    replacement.querySelectorAll(".member-picker, .table-wrap").forEach((node, index) => {
+      if (scrolls[index]) [node.scrollTop, node.scrollLeft] = scrolls[index];
+    });
+    if (!focused || !identity.length || replacement.closest("[hidden]")) return;
+    const candidates = [replacement, ...replacement.querySelectorAll("input, textarea, select, button, [tabindex]")];
+    const next = candidates.find((node) => node.tagName === focused.tagName && identity.every(([name, value]) => node.getAttribute(name) === value));
+    if (next && !next.disabled && !next.closest("[hidden]")) {
+      next.focus({ preventScroll: true });
+      if (selection) next.setSelectionRange(...selection);
+    }
+  }
 
   // 功能的作用范围：多选。「全部群聊」和「白名单的群聊」互斥，勾上一个时取消另一个
   function scopeFields(feature) {
     const chosen = draft[feature.scope] || [];
     const needsWhitelist = !draft.whitelistId;
-    return `<div class="field-row"><label>作用范围</label><div>
+    return `<div class="field-row" data-group-settings-scope="${feature.scope}"><label>作用范围</label><div>
       ${SCOPE_OPTIONS.map(([key, label]) => `<label class="check-row"><input type="checkbox" value="${key}" ${chosen.includes(key) ? "checked" : ""} data-scope-for="${feature.scope}" data-scope-value="${key}">${label}</label>`).join("")}
       <p class="field-hint">至少选择一项。${needsWhitelist && chosen.includes("whitelistGroups") ? "选择了「白名单的群聊」，需要先为这个分组选择一份白名单。" : "「全部群聊」和「白名单的群聊」不能同时选择。"}</p></div></div>`;
   }
@@ -202,9 +243,9 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   function assetSelect(key, kind, value) {
     const options = assets.filter((asset) => asset.kind === kind);
     if (!options.length) {
-      return `<div class="field-row"><label>使用资产</label><div><span class="field-empty">还没有可用的${KIND[kind].label}，请先在「资产」里添加。</span></div></div>`;
+      return `<div class="field-row" data-group-settings-asset-field="${key}"><label>使用资产</label><div><span class="field-empty">还没有可用的${KIND[kind].label}，请先在「资产」里添加。</span></div></div>`;
     }
-    return `<div class="field-row"><label for="select_${key}">使用资产</label>
+    return `<div class="field-row" data-group-settings-asset-field="${key}"><label for="select_${key}">使用资产</label>
       <select class="input" id="select_${key}" data-asset-select="${key}">
         <option value="">请选择</option>
         ${options.map((asset) => `<option value="${asset.id}" ${String(asset.id) === String(value || "") ? "selected" : ""}>${escapeHtml(asset.name)}${asset.secret ? "" : "（密钥未配置）"}</option>`).join("")}
@@ -231,8 +272,11 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     } finally {
       delete feishuLoading[key];
     }
-    refreshNotifyFields("notify");
-    refreshNotifyFields("sku");
+    for (const purpose of Object.keys(TARGET)) {
+      if (draft && Number(draft[TARGET[purpose].asset]) === Number(botId)) refreshNotifyFields(purpose, "groups");
+    }
+    refreshNewFriendResultFields(botId);
+    refreshAiUsageReportFields(botId);
   }
 
   async function loadFeishuMembers(botId, chatId) {
@@ -247,14 +291,32 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     } finally {
       delete feishuLoading[key];
     }
-    refreshNotifyFields("notify");
-    refreshNotifyFields("sku");
+    for (const purpose of Object.keys(TARGET)) {
+      const target = TARGET[purpose];
+      if (draft && Number(draft[target.asset]) === Number(botId) && draft[target.chat] === chatId) refreshNotifyFields(purpose, "members");
+    }
   }
 
-  // 重新渲染一个功能的配置区（purpose 是 notify 或 sku），保留当前正在输入的搜索词
-  function refreshNotifyFields(purpose = "notify") {
+  // 飞书列表返回只更新群/成员相关行，保留模型、延迟等输入节点。
+  function refreshNotifyFields(purpose = "notify", part = "all") {
     const box = document.querySelector(`#groupSettings [data-${purpose}-fields]`);
-    if (box) box.outerHTML = targetFields(purpose, draft);
+    if (!box || !draft) return;
+    if (part === "all") { replaceSettingsBlock(box, targetFields(purpose, draft)); return; }
+    const template = document.createElement("template");
+    template.innerHTML = targetFields(purpose, draft);
+    const fields = part === "groups" ? [`${purpose}-group-field`] : [`${purpose}-members-field`, "notify-owners-field"];
+    for (const field of fields) {
+      const current = box.querySelector(`[data-${field}]`);
+      const next = template.content.querySelector(`[data-${field}]`);
+      if (current && next) replaceSettingsBlock(current, next.outerHTML);
+    }
+  }
+
+  function refreshMemberPicker(purpose) {
+    const target = TARGET[purpose];
+    const box = document.querySelector(`#groupSettings [data-${purpose}-member-picker]`);
+    const members = (draft[target.members] || []).map((item) => item.openId);
+    replaceSettingsBlock(box, `<div data-${purpose}-member-picker>${memberPicker(purpose, draft[target.asset], draft[target.chat], members)}</div>`);
   }
 
   // 「选通知群、@ 成员」这部分，两个功能各有一份设置
@@ -292,15 +354,16 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     const members = settings[target.members] || [];
     const memberIds = members.map((item) => item.openId);
     const chatMembers = feishuMembers[memberKey(botId, chatId)] || [];
-    const chatBox = `<div class="field-row"><label>通知群</label><div>
-          <select class="input" ${dataName(target.chat)}>
-            <option value="">不发送</option>
+    const chatBox = `<div class="field-row" data-${purpose}-group-field><label>通知群</label><div>
+          <select class="input" ${dataName(target.chat)} aria-label="${purpose === "sku" ? "SKU 补全" : "消息群提醒"}通知群" ${botId && !groups ? "disabled" : ""}>
+            <option value="">${botId && !groups ? "正在读取飞书群…" : purpose === "sku" ? "不发送" : "请选择通知群"}</option>
+            ${chatId && !(groups || []).some((group) => group.chatId === chatId) ? `<option value="${escapeHtml(chatId)}" selected>已选通知群（${escapeHtml(chatId)}）</option>` : ""}
             ${(groups || []).map((group) => `<option value="${escapeHtml(group.chatId)}" ${group.chatId === chatId ? "selected" : ""}>${escapeHtml(group.name)}</option>`).join("")}
           </select>
           <p class="field-hint">列出的是这个机器人所在的飞书群。群不在这个列表里时，先把机器人拉进群。</p></div></div>`;
-    const memberBox = `<div class="field-row"><label>@ 的成员</label><div>
+    const memberBox = `<div class="field-row" data-${purpose}-members-field><label>@ 的成员</label><div>
           ${members.length ? members.map((item, index) => `<span class="mention-chip" style="margin:0 6px 6px 0">@${escapeHtml(item.name)}<button type="button" ${dataName(purpose + "RemoveMember")}="${index}" aria-label="移除${escapeHtml(item.name)}">${icon("close")}</button></span>`).join("") : '<span class="field-hint">还没有选择成员。</span>'}
-          <div style="margin-top:6px">${chatId ? memberPicker(purpose, botId, chatId, memberIds) : '<span class="field-hint">先选择通知群，再选择成员。</span>'}</div>
+          <div data-${purpose}-member-picker class="group-settings-member-picker">${chatId ? memberPicker(purpose, botId, chatId, memberIds) : '<span class="field-hint">先选择通知群，再选择成员。</span>'}</div>
         </div></div>`;
     if (purpose === "sku") {
       return `<div ${dataName("skuFields")}>
@@ -332,10 +395,11 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
           <label class="check-row"><input type="checkbox" id="notifyAtOwner" ${settings.notifyAtOwner ? "checked" : ""}>@ 账号所有者</label>
         </div></div>
         ${settings.notifyAtMembers ? memberBox : ""}
-        ${settings.notifyAtOwner ? `<div class="field-row"><label>账号对应的人</label><div>
+        ${settings.notifyAtOwner ? `<div class="field-row" data-notify-owners-field><label>账号对应的人</label><div>
           ${accounts.length ? accounts.map((account) => `<div class="owner-row"><span>${escapeHtml(accountName(account))}</span>
             <select class="input" data-owner-account="${account.id}">
               <option value="">不提醒</option>
+              ${settings.notifyOwners?.[account.id] && !chatMembers.some((member) => member.openId === settings.notifyOwners[account.id]) ? `<option value="${escapeHtml(settings.notifyOwners[account.id])}" selected>已选成员（${escapeHtml(settings.notifyOwners[account.id])}）</option>` : ""}
               ${chatMembers.map((member) => `<option value="${escapeHtml(member.openId)}" ${settings.notifyOwners?.[account.id] === member.openId ? "selected" : ""}>${escapeHtml(member.name)}</option>`).join("")}
             </select></div>`).join("") : '<span class="field-hint">这个分组里还没有账号。</span>'}
           <p class="field-hint">每个企微账号对应一位飞书成员。这个账号收到的客户消息提醒时，会 @ 对应的人。${chatId ? "" : " 请先选择通知群，再从群成员里选择对应的人。"}</p>
@@ -385,14 +449,307 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       </div>`;
   }
 
+  // 新好友的内部成员来自各企微账号的通讯录，和飞书通知成员分开保存
+  const newFriendDirectories = {};
+  const newFriendMemberQueries = {};
+  let newFriendRecordState = { workspaceId: null, items: [], total: 0, offset: 0, loading: false, error: "" };
+  let newFriendRecordRequest = 0;
+  const NEW_FRIEND_RECORD_LIMIT = 20;
+  const NEW_FRIEND_GROUP_GREETING_MAX_LENGTH = 4000;
+
+  function newFriendGreetingError(settings) {
+    if (!settings.settingNewFriend) return "";
+    const greeting = String(settings.newFriendGroupGreeting ?? "");
+    // 空白口径与服务端 str.strip() 一致。
+    if (!/[^\p{White_Space}\u001c-\u001f]/u.test(greeting)) return "「新好友」需要填写入群招呼语";
+    // 按 Unicode 字符计数，与服务端 len 一致，表情不额外占两个字。
+    if (Array.from(greeting).length > NEW_FRIEND_GROUP_GREETING_MAX_LENGTH) return `「新好友」入群招呼语最多${NEW_FRIEND_GROUP_GREETING_MAX_LENGTH}字`;
+    return "";
+  }
+
+  function newFriendResultTargetError(settings) {
+    if (!settings.settingNewFriend) return "";
+    const botId = Number(settings.newFriendResultBot) || 0;
+    const chatId = String(settings.newFriendResultChat || "").trim();
+    if (!botId && !chatId) return "";
+    if (!assets.some((asset) => asset.kind === "feishu" && Number(asset.id) === botId)) return "「新好友」流程结果提醒需要选择一个应用机器人资产，请重新选择";
+    if (!chatId) return "「新好友」流程结果提醒需要选择飞书群";
+    return "";
+  }
+
+  function aiUsageReportError(settings) {
+    if (!settings.settingAiUsageReport) return null;
+    if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(String(settings.aiUsageReportTime || "").trim())) {
+      return { message: "「采用率日报」发送时间需要使用合法的 HH:mm 格式（北京时间）", selector: "#aiUsageReportTime" };
+    }
+    const bot = assets.find((asset) => asset.kind === "feishu" && Number(asset.id) === Number(settings.aiUsageReportBot));
+    if (!bot || !String(bot.config?.appId || "").trim()) {
+      return { message: "「采用率日报」需要选择已填写应用 ID 的应用机器人资产，请重新选择", selector: "[data-ai-usage-report-bot]" };
+    }
+    if (!/^oc_\S+$/.test(String(settings.aiUsageReportChat || "").trim())) {
+      return { message: "「采用率日报」需要从机器人所在的飞书群中选择通知群", selector: "[data-ai-usage-report-chat]" };
+    }
+    return null;
+  }
+
+  function currentWorkspaceAccounts() {
+    const workspace = (window.__workspaces || []).find((item) => String(item.id) === String(currentWorkspaceId));
+    const ids = new Set((workspace?.accountIds || []).map(String));
+    return (window.__accounts || []).filter((account) => ids.has(String(account.id)));
+  }
+
+  function pruneDraftNewFriendMembers() {
+    if (!draft) return;
+    const ids = new Set(currentWorkspaceAccounts().map((account) => String(account.id)));
+    draft.newFriendMembers = Object.fromEntries(Object.entries(draft.newFriendMembers || {}).filter(([id]) => ids.has(id)));
+  }
+
+  // 只按已核对的表 ID 或唯一名称预选资产；没有唯一匹配时由用户选择
+  function suggestNewFriendAssets() {
+    if (!draft) return false;
+    const unique = (items) => items.length === 1 ? items[0].id : 0;
+    let changed = false;
+    if (!draft.newFriendTableId) {
+      const tables = assets.filter((asset) => asset.kind === "table");
+      const matching = tables.filter((asset) => {
+        try { return new URL(asset.config.url).searchParams.get("table") === "tblA3VYjWdCD6lCH"; }
+        catch { return false; }
+      });
+      const id = matching.length ? unique(matching) : unique(tables.filter((asset) => ["客户表", "新好友客户表"].includes(asset.name.trim())));
+      if (id) { draft.newFriendTableId = id; changed = true; }
+    }
+    if (!draft.newFriendTableBot) {
+      const bots = assets.filter((asset) => asset.kind === "feishu");
+      const exact = bots.filter((asset) => asset.name.trim() === "林森炫的智能助手");
+      const id = exact.length ? unique(exact) : unique(bots.filter((asset) => asset.name.includes("林森炫")));
+      if (id) { draft.newFriendTableBot = id; changed = true; }
+    }
+    return changed;
+  }
+
+  function newFriendAccountFields(account) {
+    const key = `${currentWorkspaceId}:${account.id}`;
+    const directory = newFriendDirectories[key];
+    const selected = draft.newFriendMembers?.[account.id] || [];
+    const query = (newFriendMemberQueries[key] || "").trim().toLowerCase();
+    const shown = (directory?.items || []).filter((member) => !query || `${member.name} ${member.department || ""} ${member.userId}`.toLowerCase().includes(query));
+    return `<div class="new-friend-account" data-new-friend-account="${account.id}">
+      <div class="column-row"><strong>${escapeHtml(accountName(account))}</strong>
+        <button class="btn btn-sm" type="button" data-new-friend-load-members="${account.id}" ${directory?.loading ? "disabled" : ""}>${directory?.loading ? "正在读取…" : directory ? "重新读取通讯录" : "读取通讯录"}</button></div>
+      <div class="new-friend-selected">${selected.length ? selected.map((member, index) => `<span class="mention-chip">${escapeHtml(member.name || member.userId)}<button type="button" data-new-friend-remove-member="${account.id}" data-member-index="${index}" aria-label="移除${escapeHtml(member.name || member.userId)}">${icon("close")}</button></span>`).join("") : '<span class="field-hint">尚未选择固定成员。</span>'}</div>
+      ${directory?.error ? `<p class="field-empty" role="status">读取失败：${escapeHtml(directory.error)}。已保存的选择保留，可以重新读取。</p>` : ""}
+      ${directory?.items ? directory.items.length ? `<input class="input" data-new-friend-member-search="${account.id}" value="${escapeHtml(newFriendMemberQueries[key] || "")}" placeholder="搜索姓名、部门或成员 ID" aria-label="搜索${escapeHtml(accountName(account))}的内部成员">
+        <div class="member-picker new-friend-member-picker">${shown.map((member) => `<label class="member-option"><input type="checkbox" data-new-friend-pick-member="${account.id}" value="${escapeHtml(member.userId)}" ${selected.some((item) => item.userId === member.userId) ? "checked" : ""}>
+          <span>${escapeHtml(member.name || member.userId)}${member.department ? ` · ${escapeHtml(member.department)}` : ""}</span></label>`).join("") || '<span class="field-hint">没有匹配的内部成员。</span>'}</div>` : '<p class="field-empty" role="status">通讯录读取成功，但没有可选择的内部成员。请核对该账号的企业通讯录后重新读取。</p>' : directory?.loading ? '<p class="field-hint" role="status">正在读取该账号的企业内部通讯录…</p>' : '<p class="field-hint">点击读取该账号的企业内部通讯录，再勾选建群时邀请的成员。</p>'}
+      ${directory?.items && selected.some((member) => !directory.items.some((item) => item.userId === member.userId)) ? '<p class="field-empty">已选成员中有人未出现在本次通讯录，请核对后移除或重选。</p>' : ""}
+    </div>`;
+  }
+
+  function refreshNewFriendAccount(accountId) {
+    const account = currentWorkspaceAccounts().find((item) => String(item.id) === String(accountId));
+    const box = document.querySelector(`#groupSettings [data-new-friend-account="${Number(accountId)}"]`);
+    if (account && box) replaceSettingsBlock(box, newFriendAccountFields(account));
+  }
+
+  async function loadNewFriendMembers(accountId) {
+    const workspaceId = currentWorkspaceId;
+    const key = `${workspaceId}:${accountId}`;
+    if (newFriendDirectories[key]?.loading) return;
+    newFriendDirectories[key] = { ...newFriendDirectories[key], loading: true, error: "" };
+    refreshNewFriendAccount(accountId);
+    try {
+      const data = await api(`/api/workspaces/${workspaceId}/new-friend/accounts/${accountId}/members`);
+      newFriendDirectories[key] = { items: data.items || [], loading: false, error: "" };
+    } catch (error) {
+      newFriendDirectories[key] = { loading: false, error: error.message || "无法读取企业通讯录" };
+    }
+    if (currentWorkspaceId === workspaceId) refreshNewFriendAccount(accountId);
+  }
+
+  function newFriendResultFields(settings) {
+    const botId = Number(settings.newFriendResultBot) || 0;
+    const chatId = settings.newFriendResultChat || "";
+    const bots = assets.filter((asset) => asset.kind === "feishu");
+    const validBot = bots.some((asset) => Number(asset.id) === botId);
+    const groups = validBot ? feishuGroups[botId] : null;
+    return `<div data-new-friend-result-fields>
+      <p class="group-settings-section-hint">流程结束后提醒拉群成功、需要客服处理或无需继续处理，卡片注明具体原因。机器人和通知群都留空时不外发提醒。</p>
+      <div class="field-row"><label>提醒机器人</label><div>
+        ${bots.length ? `<select class="input" data-new-friend-result-bot aria-label="流程结果提醒机器人">
+          <option value="">不发送提醒</option>
+          ${bots.map((asset) => `<option value="${asset.id}" ${Number(asset.id) === botId ? "selected" : ""}>${escapeHtml(asset.name)}${asset.secret ? "" : "（密钥未配置）"}</option>`).join("")}
+        </select>` : '<span class="field-empty">还没有可用的应用机器人，请先在「资产」里添加后选择。</span>'}
+        ${botId && !validBot ? '<p class="field-empty">原选机器人不可用，请重新选择机器人和飞书群。</p>' : ""}
+      </div></div>
+      <div class="field-row" data-new-friend-result-chat-field><label>通知群</label><div>
+        <select class="input" data-new-friend-result-chat aria-label="流程结果提醒飞书群" ${!validBot || !groups ? "disabled" : ""}>
+          <option value="">${!validBot ? "请先选择机器人" : !groups ? "正在读取飞书群…" : "请选择飞书群"}</option>
+          ${chatId && validBot && !(groups || []).some((group) => group.chatId === chatId) ? `<option value="${escapeHtml(chatId)}" selected>已保存的群（${escapeHtml(chatId)}）</option>` : ""}
+          ${(groups || []).map((group) => `<option value="${escapeHtml(group.chatId)}" ${group.chatId === chatId ? "selected" : ""}>${escapeHtml(group.name)}</option>`).join("")}
+        </select>
+        <p class="field-hint">三种结果共用所选飞书群。群不在列表里时，先把机器人拉进群。</p>
+        ${groups && !groups.length ? '<p class="field-hint">这个机器人暂无可选飞书群，可以先把机器人拉进群；配置提醒时需选齐后保存。</p>' : ""}
+      </div></div>
+    </div>`;
+  }
+
+  function refreshNewFriendResultFields(botId = null) {
+    if (!draft || (botId !== null && Number(draft.newFriendResultBot) !== Number(botId))) return;
+    const box = document.querySelector("#groupSettings [data-new-friend-result-fields]");
+    if (!box) return;
+    if (botId === null) { replaceSettingsBlock(box, newFriendResultFields(draft)); return; }
+    const template = document.createElement("template");
+    template.innerHTML = newFriendResultFields(draft);
+    const next = template.content.querySelector("[data-new-friend-result-chat-field]");
+    replaceSettingsBlock(box.querySelector("[data-new-friend-result-chat-field]"), next.outerHTML);
+  }
+
+  function aiUsageReportFields(settings) {
+    const on = !!settings.settingAiUsageReport;
+    const botId = Number(settings.aiUsageReportBot) || 0;
+    const chatId = settings.aiUsageReportChat || "";
+    const bots = assets.filter((asset) => asset.kind === "feishu");
+    const validBot = bots.some((asset) => Number(asset.id) === botId && String(asset.config?.appId || "").trim());
+    const groups = validBot ? feishuGroups[botId] : null;
+    return `<section class="group-settings-subsection" data-ai-usage-report-fields aria-labelledby="heading_settingAiUsageReport">
+      ${toggleHtml("settingAiUsageReport", "采用率日报", "每天汇总前一天工作台已完成的人工回复。发送前已有可用 AI 建议时统计采用情况；本次 AI 处理已登记但建议尚未生成时记为「未生成」。没有实际回复的建议不计入；一次文字和图片合计一次。关闭 AI 建议回复后仍可继续统计昨天。", on)}
+      ${on ? `<div class="feature-body">
+        <div class="field-row"><label for="aiUsageReportTime">发送时间</label><div>
+          <input class="input" id="aiUsageReportTime" type="time" step="60" value="${escapeHtml(settings.aiUsageReportTime ?? "09:00")}" style="max-width:180px">
+          <p class="field-hint">北京时间，每天在此时间发送前一天的采用率日报。</p></div></div>
+        <div class="field-row"><label>发送机器人</label><div>
+          ${bots.length ? `<select class="input" data-ai-usage-report-bot aria-label="采用率日报发送机器人">
+            <option value="">请选择机器人</option>
+            ${bots.map((asset) => `<option value="${asset.id}" ${Number(asset.id) === botId ? "selected" : ""}>${escapeHtml(asset.name)}${String(asset.config?.appId || "").trim() ? "" : "（应用 ID 未配置）"}</option>`).join("")}
+          </select>` : '<span class="field-empty">还没有可用的应用机器人，请先在「资产」里添加后选择。</span>'}
+          ${botId && !validBot ? '<p class="field-empty">原选机器人不可用，请重新选择机器人和飞书群。</p>' : ""}
+        </div></div>
+        <div class="field-row" data-ai-usage-report-chat-field><label>通知群</label><div>
+          <select class="input" data-ai-usage-report-chat aria-label="采用率日报通知群" ${!validBot || !groups ? "disabled" : ""}>
+            <option value="">${!validBot ? "请先选择机器人" : !groups ? "正在读取飞书群…" : "请选择飞书群"}</option>
+            ${chatId && validBot && !(groups || []).some((group) => group.chatId === chatId) ? `<option value="${escapeHtml(chatId)}" selected>${escapeHtml(settings.aiUsageReportChatName || "已保存的群")}（${escapeHtml(chatId)}）</option>` : ""}
+            ${(groups || []).map((group) => `<option value="${escapeHtml(group.chatId)}" ${group.chatId === chatId ? "selected" : ""}>${escapeHtml(group.name)}</option>`).join("")}
+          </select>
+          <p class="field-hint">从所选机器人所在的飞书群中选择；群不在列表里时，先把机器人拉进群。</p>
+          ${groups && !groups.length ? '<p class="field-hint">这个机器人暂无可选飞书群，请先把机器人拉进群后刷新页面。</p>' : ""}
+        </div></div>
+      </div>` : '<p class="group-settings-disabled">日报未启用。开启后可配置，点击「保存设置」才会生效。</p>'}
+    </section>`;
+  }
+
+  function refreshAiUsageReportFields(botId = null) {
+    if (!draft || (botId !== null && Number(draft.aiUsageReportBot) !== Number(botId))) return;
+    const box = document.querySelector("#groupSettings [data-ai-usage-report-fields]");
+    if (!box) return;
+    if (botId === null) { replaceSettingsBlock(box, aiUsageReportFields(draft)); return; }
+    const template = document.createElement("template");
+    template.innerHTML = aiUsageReportFields(draft);
+    const next = template.content.querySelector("[data-ai-usage-report-chat-field]");
+    if (next) replaceSettingsBlock(box.querySelector("[data-ai-usage-report-chat-field]"), next.outerHTML);
+  }
+
+  function newFriendFields(settings) {
+    const accounts = currentWorkspaceAccounts();
+    return `<div data-new-friend-fields>
+      <section class="group-settings-subsection" aria-labelledby="newFriendServiceTitle">
+        <h3 id="newFriendServiceTitle">服务与客户表</h3>
+        ${assetSelect("newFriendAsset", "ai", settings.newFriendAsset)}
+        <div class="field-row"><label>客户表</label><div>${tableSelect("newFriendTableId", settings)}
+          <p class="field-hint">沿用自由市场的客户表。自动预选后请核对，再统一保存。</p></div></div>
+        <div class="field-row"><label>读写表的机器人</label><div>${tableBotSelect(settings, "newFriendTableBot")}
+          <p class="field-hint">机器人需要客户表读写权限；没有唯一匹配时请手动选择。</p></div></div>
+        <details class="group-settings-help"><summary>固定流程说明</summary><p>私聊话术、等待时长、分支和提示词使用固定流程，模型固定为 deepseek-v4-flash。</p></details>
+      </section>
+      <section class="group-settings-subsection" aria-labelledby="newFriendGroupTitle">
+        <h3 id="newFriendGroupTitle">建群设置</h3>
+        <div class="field-row new-friend-members"><label>建群固定成员</label><div>
+          ${accounts.length ? accounts.map(newFriendAccountFields).join("") : '<p class="field-empty">这个分组还没有企微账号，请先在分组管理中分配账号。</p>'}
+          <p class="field-hint">为本组每个账号分别选择至少一位其他内部成员，最多30人。移出分组后清除该账号的选择。</p></div></div>
+        <div class="field-row"><label for="newFriendGroupGreeting">入群招呼语</label><div>
+          <textarea class="textarea" id="newFriendGroupGreeting" rows="4" aria-describedby="newFriendGroupGreetingHint">${escapeHtml(settings.newFriendGroupGreeting)}</textarea>
+          <p class="field-hint" id="newFriendGroupGreetingHint">建群成功后发到新群。开启时必填，最多${NEW_FRIEND_GROUP_GREETING_MAX_LENGTH}字。</p></div></div>
+      </section>
+      <section class="group-settings-subsection" aria-labelledby="newFriendResultTitle">
+        <h3 id="newFriendResultTitle">结果提醒</h3>
+        ${newFriendResultFields(settings)}
+      </section>
+    </div>`;
+  }
+
+  const NEW_FRIEND_STATUS = {
+    queued: "已登记", pending_open: "等待发送首条", pending: "待处理", processing: "处理中", planning: "生成话术中", delivering: "执行中", sending: "提交中",
+    awaiting_reply: "等待首条回复", awaiting_d2: "等待 D2 表态", done: "完成", completed: "完成", sent: "成功",
+    synced: "已同步", confirmed: "已确认", failed: "失败", error: "错误", retry: "等待重试", retrying: "重试中",
+    unknown: "结果未知 / 待核对", waiting_confirmation: "结果未知 / 等待核对", needs_review: "待人工核对", blocked: "等待处理", cancelled: "已取消", skipped: "已跳过",
+    initial: "初次分流", d2_followup: "D2 后续", finished: "已结束", contact: "建联信息", group: "群信息", unregistered: "未登记",
+  };
+
+  const NEW_FRIEND_RESULT_NOTIFY_STATUS = {
+    pending: "待发送", sending: "发送中", sent: "已发送", failed: "失败", cancelled: "已取消",
+    skipped: "未配置", needs_review: "待人工核对", unregistered: "未登记",
+  };
+
+  function newFriendRecordStatus(status, error, stage = "", result = null, statusNames = NEW_FRIEND_STATUS) {
+    const tone = ["unknown", "waiting_confirmation", "needs_review"].includes(status) ? "review" : error || ["failed", "error"].includes(status) ? "error" : ["done", "completed", "sent", "synced", "confirmed"].includes(status) ? "ok" : "";
+    const detail = result && Object.keys(result).length ? `<details><summary>结果详情</summary><pre>${escapeHtml(JSON.stringify(result, null, 2))}</pre></details>` : "";
+    return `<span class="new-friend-status" data-tone="${tone}">${escapeHtml(statusNames[status] || status || "尚无结果")}</span>
+      ${stage ? `<small>${escapeHtml(NEW_FRIEND_STATUS[stage] || stage)}</small>` : ""}${error ? `<div class="new-friend-record-error">${escapeHtml(error)}</div>` : ""}${detail}`;
+  }
+
+  function newFriendRecordsFields() {
+    const state = newFriendRecordState.workspaceId === currentWorkspaceId ? newFriendRecordState : { items: [], total: 0, offset: 0 };
+    return `<div class="feature-body new-friend-records" data-new-friend-records>
+      <div class="column-row"><strong>运行记录</strong><button class="btn btn-sm" type="button" data-new-friend-refresh ${state.loading ? "disabled" : ""}>${state.loading ? "正在刷新…" : "刷新记录"}</button></div>
+      <p class="field-hint">流程、建群、入群招呼语、客户表同步和流程结果提醒分别显示状态。结果未知或待核对时，请先核对实际结果。清除只移除本次流程记录，保留聊天。</p>
+      ${state.error ? `<p class="field-empty" role="status">读取记录失败：${escapeHtml(state.error)}，请重新刷新。</p>` : ""}
+      ${state.items.length ? `<div class="table-wrap"><table class="account-table"><thead><tr><th>客户 / 登记时间</th><th>流程</th><th>建群</th><th>入群招呼语</th><th>客户表同步</th><th>流程结果提醒</th><th>操作</th></tr></thead><tbody>
+        ${state.items.map((item, index) => `<tr><td><strong>${escapeHtml(item.customer_name || item.peer_id || "未命名客户")}</strong><small>${escapeHtml(formatTime(item.created_at))}</small>
+          ${item.account_id ? `<small>账号：${escapeHtml(accountName((window.__accounts || []).find((account) => String(account.id) === String(item.account_id)) || { id: item.account_id }))}</small>` : ""}</td>
+          <td>${newFriendRecordStatus(item.status, item.error, item.phase)}${item.intent ? `<small>分支：${escapeHtml(item.intent)}</small>` : ""}</td>
+          <td>${newFriendRecordStatus(item.group_status, item.group_error, "", item.group_result)}${item.group_id ? `<small>群 ID：${escapeHtml(item.group_id)}</small>` : ""}</td>
+          <td>${newFriendRecordStatus(item.greeting_status || "unregistered", item.greeting_error)}${item.greeting_target ? `<small>目标群：${escapeHtml(item.greeting_target)}</small>` : ""}</td>
+          <td>${newFriendRecordStatus(item.sync_status, item.sync_error, item.sync_stage, item.sync_result)}</td>
+          <td>${newFriendRecordStatus(item.result_notify_status || "unregistered", item.result_notify_error, "", null, NEW_FRIEND_RESULT_NOTIFY_STATUS)}</td>
+          <td>${item.requires_review ? '<small class="new-friend-record-error">存在未确认的发送、建群或写表结果；清除前请核对实际记录。</small>' : ""}
+            <button class="btn btn-sm" type="button" data-new-friend-clear="${index}" ${item.can_clear === true && !state.loading ? "" : "disabled"} title="${escapeHtml(item.clear_block_reason || "清除这次流程记录，保留聊天")}">清除</button>
+            ${item.clear_block_reason ? `<small>${escapeHtml(item.clear_block_reason)}</small>` : ""}</td></tr>`).join("")}
+      </tbody></table></div>` : `<p class="field-hint">${state.loading ? "正在读取记录…" : state.error ? "" : "这个分组还没有新好友流程记录。"}</p>`}
+      <div class="new-friend-pagination"><span class="field-hint">共 ${Number(state.total) || 0} 条${state.items.length ? `，当前 ${state.offset + 1}–${state.offset + state.items.length} 条` : ""}</span>
+        <button class="btn btn-sm" type="button" data-new-friend-record-page="${Math.max(0, state.offset - NEW_FRIEND_RECORD_LIMIT)}" ${state.offset > 0 && !state.loading ? "" : "disabled"}>上一页</button>
+        <button class="btn btn-sm" type="button" data-new-friend-record-page="${state.offset + NEW_FRIEND_RECORD_LIMIT}" ${state.offset + state.items.length < state.total && !state.loading ? "" : "disabled"}>下一页</button></div>
+    </div>`;
+  }
+
+  function refreshNewFriendRecords() {
+    const box = document.querySelector("#groupSettings [data-new-friend-records]");
+    if (box) replaceSettingsBlock(box, newFriendRecordsFields());
+  }
+
+  async function loadNewFriendRecords(offset = 0) {
+    const workspaceId = currentWorkspaceId;
+    if (!workspaceId) return;
+    const requestId = ++newFriendRecordRequest;
+    newFriendRecordState = { ...(newFriendRecordState.workspaceId === workspaceId ? newFriendRecordState : { items: [], total: 0, offset: 0 }), workspaceId, loading: true, error: "" };
+    refreshNewFriendRecords();
+    try {
+      const data = await api(`/api/workspaces/${workspaceId}/new-friend/records?limit=${NEW_FRIEND_RECORD_LIMIT}&offset=${offset}`);
+      if (requestId !== newFriendRecordRequest || currentWorkspaceId !== workspaceId) return;
+      newFriendRecordState = { workspaceId, items: data.items || [], total: data.total || 0, offset: data.offset ?? offset, loading: false, error: "" };
+    } catch (error) {
+      if (requestId !== newFriendRecordRequest || currentWorkspaceId !== workspaceId) return;
+      newFriendRecordState = { ...newFriendRecordState, loading: false, error: error.message || "无法读取记录" };
+    }
+    refreshNewFriendRecords();
+  }
+
   // 选择一个飞书机器人资产的下拉框
   function tableBotSelect(settings, key = "skuTableAsset", kind = "feishu") {
     const options = assets.filter((asset) => asset.kind === kind);
-    if (!options.length) return '<span class="field-empty">还没有可用的应用机器人，请先在「资产」里添加。</span>';
-    return `<select class="input" ${dataName(key)}>
+    if (!options.length) return `<div data-group-settings-bot-field="${key}"><span class="field-empty">还没有可用的应用机器人，请先在「资产」里添加。</span></div>`;
+    return `<div data-group-settings-bot-field="${key}"><select class="input" ${dataName(key)}>
         <option value="">请选择</option>
         ${options.map((asset) => `<option value="${asset.id}" ${String(asset.id) === String(settings[key] || "") ? "selected" : ""}>${escapeHtml(asset.name)}${asset.secret ? "" : "（密钥未配置）"}</option>`).join("")}
-      </select>`;
+      </select></div>`;
   }
 
   // 「管理飞书表」入口：跳到资产页。点击由 groupSettings 上的事件处理，这里只负责显示
@@ -402,9 +759,9 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   function tableSelect(key, settings) {
     const options = assets.filter((asset) => asset.kind === "table");
     if (!options.length) {
-      return `<span class="field-empty">还没有登记飞书表，请先在「资产」页的「飞书表」里添加。</span> ${manageTablesButton()}`;
+      return `<div data-group-settings-table-field="${key}"><span class="field-empty">还没有登记飞书表，请先在「资产」页的「飞书表」里添加。</span> ${manageTablesButton()}</div>`;
     }
-    return `<div class="column-row">
+    return `<div class="column-row" data-group-settings-table-field="${key}">
       <select class="input" ${dataName(key)}>
         <option value="">请选择</option>
         ${options.map((asset) => `<option value="${asset.id}" ${String(asset.id) === String(settings[key] || "") ? "selected" : ""}>${escapeHtml(asset.name)}</option>`).join("")}
@@ -420,9 +777,9 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   function whitelistPicker() {
     const chosen = draft.whitelistId;
     const used = FEATURES.some((feature) => feature.scope && draft[feature.key] && draft[feature.scope].includes("whitelistGroups"));
-    return `<section class="feature feature--wide">
-      <div class="feature-head"><h2>白名单</h2>
-        <button class="help-dot" type="button" aria-label="白名单说明" title="一份群名单，在「白名单」页面管理。作用范围里选了「白名单的群聊」的功能，只对这份名单里的群生效。">?</button></div>
+    return `<div>
+      <div class="feature-head"><h2>白名单</h2></div>
+      <p class="feature-desc">为本组选用一份群名单。各功能是否使用它，由各自的作用范围决定；不限制工作台接收消息。</p>
       <div class="feature-body">
         <div class="field-row"><label for="workspaceWhitelist">使用的白名单</label><div>
           <select class="input" id="workspaceWhitelist">
@@ -439,69 +796,230 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
           })() : ""}
         </div></div>
       </div>
-    </section>`;
+    </div>`;
   }
 
-  function renderGroupSettings() {
+  function featureWarning(feature) {
+    if (!draft[feature.key] || !feature.assetKey) return "";
+    const chosen = assets.some((asset) => String(asset.id) === String(draft[feature.assetKey]) && asset.kind === feature.kind);
+    return chosen ? "" : assets.some((asset) => asset.kind === feature.kind) ? "请选择资产" : `请先添加${KIND[feature.kind].label}`;
+  }
+
+  function settingsPanelContent(panel) {
+    if (panel === "whitelist") return whitelistPicker();
+    if (panel === "quick-inputs") return `<div><div class="feature-head"><h2>快捷输入</h2>
+      <button class="btn" type="button" id="manageQuickInputs">${icon("edit")}管理快捷输入</button></div>
+      <p class="feature-desc">本组账号共用 <span id="quickInputCount">${quickInputCount}</span> 条快捷输入，可含文字和最多五张图片。</p>
+      <p class="field-hint">快捷输入在管理窗口内单独保存，不随设置模板载入或保存。账号自己的快捷输入在「企微账号」页面管理。</p></div>`;
+    const feature = FEATURES.find((item) => item.panel === panel);
+    const on = !!draft[feature.key];
+    const extra = feature.extra === "notify" || feature.extra === "sku" ? targetFields(feature.extra, draft)
+      : feature.extra === "joinGuide" ? joinGuideFields(draft)
+      : feature.extra === "newFriend" ? newFriendFields(draft)
+      : feature.extra ? tableSendFields(feature.extra, draft) : "";
+    const body = on ? `<div class="feature-body">${feature.scope ? scopeFields(feature) : ""}${feature.assetKey && feature.extra !== "newFriend" ? assetSelect(feature.assetKey, feature.kind, draft[feature.assetKey]) : ""}${extra}</div>`
+      : '<p class="group-settings-disabled">此功能未启用。开启上方开关后可配置，点击「保存设置」才会生效。</p>';
+    const content = feature.extra === "newFriend" ? `<div class="group-settings-tabs" role="tablist" aria-label="新好友自动建群">
+        <button type="button" id="newFriendTab-config" role="tab" data-new-friend-tab="config" aria-controls="newFriendPanel-config">配置</button>
+        <button type="button" id="newFriendTab-records" role="tab" data-new-friend-tab="records" aria-controls="newFriendPanel-records">运行记录</button></div>
+      <div id="newFriendPanel-config" role="tabpanel" aria-labelledby="newFriendTab-config" data-new-friend-tab-panel="config">${body}</div>
+      <div id="newFriendPanel-records" role="tabpanel" aria-labelledby="newFriendTab-records" data-new-friend-tab-panel="records">${newFriendRecordsFields()}</div>` : body;
+    return `<div>${toggleHtml(feature.key, feature.title, feature.desc, on, featureWarning(feature))}${content}${panel === "ai" ? aiUsageReportFields(draft) : ""}</div>`;
+  }
+
+  function loadSettingsLists() {
+    for (const purpose of Object.keys(TARGET)) {
+      const target = TARGET[purpose];
+      if (draft[purpose === "sku" ? "settingSku" : "settingNotify"] && draft[target.asset]) {
+        loadFeishuGroups(draft[target.asset]);
+        if (draft[target.chat]) loadFeishuMembers(draft[target.asset], draft[target.chat]);
+      }
+    }
+    if (draft.settingNewFriend && draft.newFriendResultBot) loadFeishuGroups(draft.newFriendResultBot);
+    if (draft.settingAiUsageReport && assets.some((asset) => asset.kind === "feishu" && Number(asset.id) === Number(draft.aiUsageReportBot) && String(asset.config?.appId || "").trim())) {
+      loadFeishuGroups(draft.aiUsageReportBot);
+    }
+  }
+
+  function setNewFriendTab(tab) {
+    activeNewFriendTab = tab === "records" ? "records" : "config";
+    document.querySelectorAll("#groupSettings [data-new-friend-tab]").forEach((button) => {
+      const selected = button.dataset.newFriendTab === activeNewFriendTab;
+      button.setAttribute("aria-selected", String(selected));
+      button.tabIndex = selected ? 0 : -1;
+      button.classList.toggle("is-active", selected);
+    });
+    document.querySelectorAll("#groupSettings [data-new-friend-tab-panel]").forEach((box) => { box.hidden = box.dataset.newFriendTabPanel !== activeNewFriendTab; });
+    if (activeNewFriendTab === "records" && newFriendRecordState.workspaceId !== currentWorkspaceId) loadNewFriendRecords();
+  }
+
+  function updateSettingsNavigation() {
+    if (!draft) return;
+    for (const panel of SETTINGS_PANELS) {
+      const state = document.querySelector(`[data-group-settings-state="${panel.panel}"]`);
+      if (!state) continue;
+      state.textContent = panel.key ? draft[panel.key] ? "已启用" : "未启用" : panel.panel === "whitelist" ? draft.whitelistId ? "已选用" : "未选用" : `${quickInputCount} 条`;
+      state.dataset.state = panel.key ? draft[panel.key] ? "on" : "off" : panel.panel === "whitelist" && draft.whitelistId ? "on" : "info";
+    }
+    for (const feature of FEATURES) {
+      const warning = document.querySelector(`[data-group-settings-warning="${feature.key}"]`);
+      if (warning) { warning.textContent = featureWarning(feature); warning.hidden = !warning.textContent; }
+    }
+  }
+
+  function refreshSettingsAssetControls() {
+    if (!draft) return;
+    for (const feature of FEATURES.filter((item) => item.assetKey)) {
+      const box = document.querySelector(`[data-group-settings-asset-field="${feature.assetKey}"]`);
+      replaceSettingsBlock(box, assetSelect(feature.assetKey, feature.kind, draft[feature.assetKey]));
+    }
+    document.querySelectorAll("#groupSettings [data-group-settings-bot-field]").forEach((box) => {
+      replaceSettingsBlock(box, tableBotSelect(draft, box.dataset.groupSettingsBotField));
+    });
+    document.querySelectorAll("#groupSettings [data-group-settings-table-field]").forEach((box) => {
+      replaceSettingsBlock(box, tableSelect(box.dataset.groupSettingsTableField, draft));
+    });
+    refreshNewFriendResultFields();
+    refreshAiUsageReportFields();
+    updateSettingsNavigation();
+    loadSettingsLists();
+  }
+
+  // 功能切换只改可见性；所有输入和同一份 draft 始终保留。
+  function selectSettingsPanel(panel) {
+    activeSettingsPanel = SETTINGS_PANELS.some((item) => item.panel === panel) ? panel : "whitelist";
+    document.querySelectorAll("#groupSettings [data-group-settings-panel]").forEach((box) => { box.hidden = box.dataset.groupSettingsPanel !== activeSettingsPanel; });
+    document.querySelectorAll("#groupSettings [data-group-settings-nav]").forEach((button) => {
+      const selected = button.dataset.groupSettingsNav === activeSettingsPanel;
+      button.classList.toggle("is-active", selected);
+      if (selected) button.setAttribute("aria-current", "true"); else button.removeAttribute("aria-current");
+    });
+  }
+
+  function updateSettingsButtons() {
+    for (const id of ["saveSettingsButton", "loadTemplateButton", "saveTemplateButton"]) $(id).disabled = !draft || settingsSaving;
+  }
+
+  function renderGroupSettings(refreshAll = false) {
     const box = $("groupSettings");
+    updateSettingsButtons();
+    box.setAttribute("aria-busy", String(!draft && !!currentWorkspaceId));
     if (!draft) {
-      box.innerHTML = currentWorkspaceId
-        ? `<div class="cell-empty">正在读取这个分组的设置…</div>`
-        : `<div class="cell-empty">请先在「分组管理」里选择一个分组。</div>`;
+      box.innerHTML = currentWorkspaceId ? '<div class="cell-empty">正在读取这个分组的设置…</div>' : '<div class="cell-empty">请先在「分组管理」里选择一个分组。</div>';
       return;
     }
-    // 每个功能各自成一个区块
-    box.innerHTML = whitelistPicker() + FEATURES.map((feature) => {
-      const on = !!draft[feature.key];
-      // 消息群提醒、SKU 补全和读表发消息的配置区自带内容
-      const extra = feature.extra === "notify" || feature.extra === "sku" ? targetFields(feature.extra, draft)
-        : feature.extra === "joinGuide" ? joinGuideFields(draft)
-        : feature.extra ? tableSendFields(feature.extra, draft) : "";
-      // 功能打开后显示它的配置：作用范围、选用的资产，以及这个功能自己的其他设置
-      const body = !on
-        ? ""
-        : `<div class="feature-body">${feature.scope ? scopeFields(feature) : ""}${feature.assetKey ? assetSelect(feature.assetKey, feature.kind, draft[feature.assetKey]) : ""}${extra}</div>`;
-      const chosen = assets.some((asset) => String(asset.id) === String(draft[feature.assetKey]) && asset.kind === feature.kind);
-      const kindAssets = assets.some((asset) => asset.kind === feature.kind);
-      const warning = on && feature.assetKey && !chosen ? (kindAssets ? "请选择资产" : `请先添加${KIND[feature.kind].label}`) : "";
-      // 消息群提醒和 SKU 补全：功能打开时读取发提醒的机器人所在的群；选了群就读取群成员
-      if ((feature.extra === "notify" || feature.extra === "sku") && on) {
-        const target = TARGET[feature.extra];
-        if (draft[target.asset]) {
-          loadFeishuGroups(draft[target.asset]);
-          if (draft[target.chat]) loadFeishuMembers(draft[target.asset], draft[target.chat]);
-        }
+    if (!$("groupSettingsPanels")) {
+      box.innerHTML = `<div class="group-settings-layout"><nav class="group-settings-nav" id="groupSettingsNav" aria-label="分组设置功能">
+        <p class="group-settings-nav-title">功能目录</p>${SETTINGS_PANELS.map((item) => `<button class="group-settings-nav-item" type="button" data-group-settings-nav="${item.panel}" aria-controls="groupSettingsPanel-${item.panel}"><span>${escapeHtml(item.title)}</span><small data-group-settings-state="${item.panel}"></small></button>`).join("")}
+        <p class="group-settings-nav-note">开关和配置统一保存后生效</p></nav>
+        <div class="group-settings-panels" id="groupSettingsPanels">${SETTINGS_PANELS.map((item) => `<section class="feature group-settings-panel" id="groupSettingsPanel-${item.panel}" data-group-settings-panel="${item.panel}" aria-label="${escapeHtml(item.title)}" tabindex="-1" hidden>
+          <p class="group-settings-error" data-group-settings-error role="alert" tabindex="-1" hidden></p><div data-group-settings-content>${settingsPanelContent(item.panel)}</div></section>`).join("")}</div></div>`;
+    } else {
+      const panels = refreshAll ? SETTINGS_PANELS.map((item) => item.panel) : [activeSettingsPanel];
+      for (const panel of panels) {
+        const content = $(`groupSettingsPanel-${panel}`).querySelector("[data-group-settings-content]");
+        replaceSettingsBlock(content, `<div data-group-settings-content>${settingsPanelContent(panel)}</div>`);
       }
-      return `<section class="feature">${toggleHtml(feature.key, feature.title, feature.desc, on, warning)}${body}</section>`;
-    }).join("") + `
-      <section class="feature feature--wide">
-        <div class="feature-head"><h2>快捷输入</h2>
-          <button class="help-dot" type="button" aria-label="快捷输入说明" title="客服常用的一句话，可以带最多五张图片。这里的快捷输入对这个分组里的所有账号生效；账号也可以有自己的快捷输入。">?</button>
-          <button class="btn btn-sm" type="button" id="manageQuickInputs">${icon("edit")}管理</button></div>
-        <p class="feature-desc">这个分组里的所有账号共用这些快捷输入，共 <span id="quickInputCount">${quickInputCount}</span> 条。账号自己单独的快捷输入在「企微账号」页面里设置。</p>
-      </section>`;
+    }
+    selectSettingsPanel(activeSettingsPanel);
+    setNewFriendTab(activeNewFriendTab);
+    updateSettingsNavigation();
+    loadSettingsLists();
   }
 
-  const markDirty = () => { $("settingsSaved").textContent = "有未保存的更改"; };
+  function clearSettingsError() {
+    settingsError = null;
+    document.querySelectorAll("#groupSettings [data-group-settings-error]").forEach((box) => { box.hidden = true; box.textContent = ""; });
+    document.querySelectorAll('#groupSettings [aria-invalid="true"]').forEach((input) => input.removeAttribute("aria-invalid"));
+  }
+
+  function showSettingsError(panel, message, selector = "") {
+    selectSettingsPanel(panel);
+    if (panel === "new-friend") setNewFriendTab("config");
+    clearSettingsError();
+    settingsError = { panel, message, selector };
+    const box = $(`groupSettingsPanel-${panel}`);
+    const error = box.querySelector("[data-group-settings-error]");
+    error.hidden = false;
+    error.textContent = message;
+    const field = selector ? box.querySelector(selector) : null;
+    if (field) field.setAttribute("aria-invalid", "true");
+    const target = field && !field.disabled ? field : error;
+    target.scrollIntoView({ block: "center" });
+    target.focus({ preventScroll: true });
+    toast(message);
+  }
+
+  const markDirty = () => {
+    draftRevision += 1;
+    $("settingsSaved").textContent = "有未保存的更改";
+    $("settingsSaved").dataset.tone = "dirty";
+    clearSettingsError();
+    updateSettingsNavigation();
+  };
 
   async function loadWorkspaceSettings(workspaceId) {
     if (!workspaceId) { draft = null; currentWorkspaceId = null; renderGroupSettings(); return; }
-    // 同时读取这个分组的设置、所有白名单和资产；白名单读取失败时仍然显示设置
+    const requestId = ++workspaceSettingsRequest;
+    // 同时读取设置和白名单，迟到的其他分组响应不能覆盖当前草稿。
     const [settings, lists] = await Promise.all([
       api(`/api/workspaces/${workspaceId}/settings`),
       api("/api/whitelists").then((data) => data.items, () => whitelistOptions),
     ]);
-    if (currentWorkspaceId !== workspaceId) return;
+    if (currentWorkspaceId !== workspaceId || requestId !== workspaceSettingsRequest) return;
     whitelistOptions = lists;
     draft = settings;
-    renderGroupSettings();
+    pruneDraftNewFriendMembers();
+    const suggested = draft.settingNewFriend && suggestNewFriendAssets();
+    renderGroupSettings(true);
     $("settingsSaved").textContent = "";
+    if (suggested) markDirty();
     refreshQuickInputCount();
+    loadNewFriendRecords();
   }
 
   $("groupSettings").addEventListener("click", (event) => {
+    const navigation = event.target.closest("[data-group-settings-nav]");
+    if (navigation) { selectSettingsPanel(navigation.dataset.groupSettingsNav); return; }
+    const tab = event.target.closest("[data-new-friend-tab]");
+    if (tab) { setNewFriendTab(tab.dataset.newFriendTab); return; }
+    if (!draft) return;
     const toggle = event.target.closest("[data-toggle]");
-    if (toggle) { draft[toggle.dataset.toggle] = !draft[toggle.dataset.toggle]; renderGroupSettings(); markDirty(); return; }
+    if (toggle) {
+      draft[toggle.dataset.toggle] = !draft[toggle.dataset.toggle];
+      if (toggle.dataset.toggle === "settingNewFriend" && draft.settingNewFriend) suggestNewFriendAssets();
+      renderGroupSettings(true); markDirty(); return;
+    }
+    const readMembers = event.target.closest("[data-new-friend-load-members]");
+    if (readMembers) { loadNewFriendMembers(readMembers.dataset.newFriendLoadMembers); return; }
+    const removeNewFriendMember = event.target.closest("[data-new-friend-remove-member]");
+    if (removeNewFriendMember) {
+      const accountId = removeNewFriendMember.dataset.newFriendRemoveMember;
+      draft.newFriendMembers[accountId].splice(Number(removeNewFriendMember.dataset.memberIndex), 1);
+      refreshNewFriendAccount(accountId); markDirty(); return;
+    }
+    if (event.target.closest("[data-new-friend-refresh]")) { loadNewFriendRecords(newFriendRecordState.offset || 0); return; }
+    const recordPage = event.target.closest("[data-new-friend-record-page]");
+    if (recordPage) { loadNewFriendRecords(Number(recordPage.dataset.newFriendRecordPage)); return; }
+    const clearRecord = event.target.closest("[data-new-friend-clear]");
+    if (clearRecord) {
+      const item = newFriendRecordState.items[Number(clearRecord.dataset.newFriendClear)];
+      if (!item || !item.can_clear) return;
+      if (!confirm(`确定清除「${item.customer_name || "该客户"}」这次新好友流程记录吗？聊天记录会保留；再次收到验证通过通知时可重新开始流程。`)) return;
+      const requiresReview = item.requires_review === true;
+      if (requiresReview && !confirm("请先核对企微消息、群和飞书客户表的实际结果。确认核对后清除，今后再次触发可能重新发送或建群。")) return;
+      const workspaceId = currentWorkspaceId;
+      clearRecord.disabled = true;
+      run(async () => {
+        try {
+          await api(`/api/workspaces/${workspaceId}/new-friend/records/${encodeURIComponent(item.session_key)}?created_at=${encodeURIComponent(item.created_at)}&reviewed=${requiresReview}`, { method: "DELETE" });
+          toast("新好友流程记录已清除，聊天记录保留");
+        } finally {
+          if (currentWorkspaceId === workspaceId) await loadNewFriendRecords(newFriendRecordState.offset || 0);
+        }
+      });
+      return;
+    }
     // 「管理飞书表」：跳到资产页
     if (event.target.closest("[data-manage-tables]")) { document.querySelector('.manager-nav [data-page="assets"]')?.click(); return; }
     // 进群指引：移除一张图片
@@ -545,6 +1063,17 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     if (event.target.id === "notifyAtOwner") { draft.notifyAtOwner = event.target.checked; renderGroupSettings(); markDirty(); }
   });
   $("groupSettings").addEventListener("input", (event) => {
+    if (event.target.hasAttribute("data-new-friend-member-search")) {
+      const accountId = event.target.dataset.newFriendMemberSearch;
+      const start = event.target.selectionStart;
+      const end = event.target.selectionEnd;
+      newFriendMemberQueries[`${currentWorkspaceId}:${accountId}`] = event.target.value;
+      refreshNewFriendAccount(accountId);
+      const search = document.querySelector(`[data-new-friend-member-search="${Number(accountId)}"]`);
+      search.focus(); search.setSelectionRange(start, end); return;
+    }
+    if (event.target.id === "aiUsageReportTime") { draft.aiUsageReportTime = event.target.value; markDirty(); }
+    if (event.target.id === "newFriendGroupGreeting") { draft.newFriendGroupGreeting = event.target.value; markDirty(); }
     if (event.target.id === "notifyDelay") { draft.notifyDelayMinutes = Number(event.target.value) || 0; markDirty(); }
     if (event.target.id === "skuModel") { draft.skuModel = event.target.value.trim(); markDirty(); }
     // 进群指引：欢迎语关键词、进群关键词
@@ -562,6 +1091,44 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     }
   });
   $("groupSettings").addEventListener("change", (event) => {
+    if (event.target.hasAttribute("data-ai-usage-report-bot")) {
+      draft.aiUsageReportBot = Number(event.target.value) || 0;
+      draft.aiUsageReportChat = "";
+      draft.aiUsageReportChatName = "";
+      refreshAiUsageReportFields();
+      loadSettingsLists();
+      markDirty(); return;
+    }
+    if (event.target.hasAttribute("data-ai-usage-report-chat")) {
+      draft.aiUsageReportChat = event.target.value;
+      draft.aiUsageReportChatName = (feishuGroups[draft.aiUsageReportBot] || []).find((group) => group.chatId === event.target.value)?.name || "";
+      markDirty(); return;
+    }
+    if (event.target.hasAttribute("data-new-friend-result-bot")) {
+      draft.newFriendResultBot = Number(event.target.value) || 0;
+      draft.newFriendResultChat = "";
+      refreshNewFriendResultFields();
+      if (draft.newFriendResultBot) loadFeishuGroups(draft.newFriendResultBot);
+      markDirty(); return;
+    }
+    if (event.target.hasAttribute("data-new-friend-result-chat")) {
+      draft.newFriendResultChat = event.target.value;
+      markDirty(); return;
+    }
+    const newFriendMember = event.target.closest("[data-new-friend-pick-member]");
+    if (newFriendMember) {
+      const accountId = newFriendMember.dataset.newFriendPickMember;
+      const selected = draft.newFriendMembers[accountId] || [];
+      if (newFriendMember.checked) {
+        const member = newFriendDirectories[`${currentWorkspaceId}:${accountId}`]?.items.find((item) => item.userId === newFriendMember.value);
+        if (selected.length >= 30) { newFriendMember.checked = false; toast("每个账号最多选择30位固定成员"); return; }
+        if (member && !selected.some((item) => item.userId === member.userId)) selected.push({ userId: member.userId, name: member.name });
+        draft.newFriendMembers[accountId] = selected;
+      } else {
+        draft.newFriendMembers[accountId] = selected.filter((item) => item.userId !== newFriendMember.value);
+      }
+      refreshNewFriendAccount(accountId); markDirty(); return;
+    }
     if (event.target.id === "workspaceWhitelist") {
       draft.whitelistId = Number(event.target.value);
       renderGroupSettings();
@@ -603,12 +1170,12 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       draft.skuTableAsset = Number(event.target.value);
       renderGroupSettings(); markDirty(); return;
     }
-    // 三处选用哪张飞书表。表地址由后端在保存设置时按选中的表填回
-    for (const [attribute, key] of [["data-sku-table-id", "skuTableId"], ["data-table-send-free-table-id", "tableSendFreeTableId"], ["data-table-send-service-table-id", "tableSendServiceTableId"]]) {
+    // 选用哪张飞书表。表地址由后端在保存设置时按选中的表填回
+    for (const [attribute, key] of [["data-sku-table-id", "skuTableId"], ["data-table-send-free-table-id", "tableSendFreeTableId"], ["data-table-send-service-table-id", "tableSendServiceTableId"], ["data-new-friend-table-id", "newFriendTableId"]]) {
       if (event.target.hasAttribute(attribute)) { draft[key] = Number(event.target.value); markDirty(); return; }
     }
     // 读表发消息：读写表的机器人、发送账号
-    for (const [attribute, key] of [["data-table-send-free-bot", "tableSendFreeBot"], ["data-table-send-service-bot", "tableSendServiceBot"]]) {
+    for (const [attribute, key] of [["data-table-send-free-bot", "tableSendFreeBot"], ["data-table-send-service-bot", "tableSendServiceBot"], ["data-new-friend-table-bot", "newFriendTableBot"]]) {
       if (event.target.hasAttribute(attribute)) { draft[key] = Number(event.target.value); renderGroupSettings(); markDirty(); return; }
     }
     if (event.target.hasAttribute("data-sku-notify-asset")) {
@@ -653,50 +1220,77 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   });
   $("saveSettingsButton").addEventListener("click", () => {
     if (!draft || !currentWorkspaceId) { toast("请先打开一个分组"); return; }
-    const missing = FEATURES.filter((feature) => draft[feature.key] && feature.assetKey
+    clearSettingsError();
+    const reportError = aiUsageReportError(draft);
+    if (reportError) { showSettingsError("ai", reportError.message, reportError.selector); return; }
+    const greetingError = newFriendGreetingError(draft);
+    if (greetingError) { showSettingsError("new-friend", greetingError, "#newFriendGroupGreeting"); return; }
+    const resultTargetError = newFriendResultTargetError(draft);
+    if (resultTargetError) { showSettingsError("new-friend", resultTargetError, "[data-new-friend-result-bot]"); return; }
+    const missing = FEATURES.find((feature) => draft[feature.key] && feature.assetKey
       && !assets.some((asset) => String(asset.id) === String(draft[feature.assetKey]) && asset.kind === feature.kind));
-    if (missing.length) {
-      toast(`「${missing.map((feature) => feature.title).join("」「")}」还没有选择资产`);
-      renderGroupSettings();
-      return;
-    }
-    // SKU 补全要写入求购表：需要读写表的机器人、选中的飞书表和模型
+    if (missing) { showSettingsError(missing.panel, `「${missing.title}」还没有选择资产`, `#select_${missing.assetKey}`); return; }
     if (draft.settingSku) {
-      if (!draft.skuTableAsset) { toast("「SKU 补全」需要选择读写求购表使用的机器人"); return; }
-      if (!draft.skuTableId) { toast("「SKU 补全」需要选择一张飞书表"); return; }
-      if (!draft.skuModel.trim()) { toast("「SKU 补全」需要填写使用的模型"); return; }
-      if (draft.skuNotifyChat && !draft.skuNotifyAsset) { toast("「SKU 补全」选择了通知群，还需要选择发提醒的机器人"); return; }
+      if (!draft.skuTableAsset) { showSettingsError("sku", "「SKU 补全」需要选择读写求购表使用的机器人", "[data-sku-table-asset]"); return; }
+      if (!draft.skuTableId) { showSettingsError("sku", "「SKU 补全」需要选择一张飞书表", "[data-sku-table-id]"); return; }
+      if (!String(draft.skuModel || "").trim()) { showSettingsError("sku", "「SKU 补全」需要填写使用的模型", "#skuModel"); return; }
+      if (draft.skuNotifyChat && !draft.skuNotifyAsset) { showSettingsError("sku", "「SKU 补全」选择了通知群，还需要选择发提醒的机器人", "[data-sku-notify-asset]"); return; }
     }
-    // 进群指引：打开后要有欢迎语关键词、进群关键词和两张图片
+    if (draft.settingNewFriend) {
+      if (!draft.newFriendTableId) { showSettingsError("new-friend", "「新好友」需要选择客户表", "[data-new-friend-table-id]"); return; }
+      if (!draft.newFriendTableBot) { showSettingsError("new-friend", "「新好友」需要选择读写客户表的机器人", "[data-new-friend-table-bot]"); return; }
+      const accounts = currentWorkspaceAccounts();
+      if (!accounts.length) { showSettingsError("new-friend", "「新好友」需要先为这个分组分配企微账号"); return; }
+      for (const account of accounts) {
+        const members = draft.newFriendMembers?.[account.id] || [];
+        if (!members.some((item) => item.userId !== String(account.userId || ""))) { showSettingsError("new-friend", `「新好友」需要为「${accountName(account)}」选择至少一位该账号之外的内部固定成员`, `[data-new-friend-account="${account.id}"]`); return; }
+        const directory = newFriendDirectories[`${currentWorkspaceId}:${account.id}`];
+        if (directory?.items && members.some((member) => !directory.items.some((item) => item.userId === member.userId))) {
+          showSettingsError("new-friend", `「${accountName(account)}」有固定成员未出现在本次通讯录，请核对后重选`, `[data-new-friend-account="${account.id}"]`); return;
+        }
+      }
+    }
     if (draft.settingJoinGuide) {
-      if (!(draft.joinGuideWelcomeKeyword || "").trim()) { toast("「进群指引」需要填写欢迎语关键词"); return; }
-      if (!(draft.joinGuideKeywords || []).length) { toast("「进群指引」需要填写至少一个进群关键词"); return; }
-      if ((draft.joinGuideImages || []).length !== 2) { toast("「进群指引」需要上传两张图片"); return; }
+      if (!(draft.joinGuideWelcomeKeyword || "").trim()) { showSettingsError("join-guide", "「进群指引」需要填写欢迎语关键词", "#joinGuideWelcomeKeyword"); return; }
+      if (!(draft.joinGuideKeywords || []).length) { showSettingsError("join-guide", "「进群指引」需要填写至少一个进群关键词", "#joinGuideKeywords"); return; }
+      if ((draft.joinGuideImages || []).length !== 2) { showSettingsError("join-guide", "「进群指引」需要上传两张图片", "[data-join-guide-add-image]"); return; }
     }
-    // 消息群提醒：打开后要选通知群；勾了「@ 固定成员」就要选至少一位成员
     if (draft.settingNotify) {
-      if (!draft.notifyChat) { toast("「消息群提醒」需要选择通知群"); return; }
-      if (draft.notifyAtMembers && !(draft.notifyMembers || []).length) { toast("「消息群提醒」勾选了「@ 固定成员」，需要选择至少一位成员"); return; }
+      if (!draft.notifyChat) { showSettingsError("notify", "「消息群提醒」需要选择通知群", "[data-notify-chat]"); return; }
+      if (draft.notifyAtMembers && !(draft.notifyMembers || []).length) { showSettingsError("notify", "「消息群提醒」勾选了「@ 固定成员」，需要选择至少一位成员", "#notifyAtMembers"); return; }
     }
-    // 读表发消息：需要选中的飞书表和读写表的机器人
-    for (const [enabled, tableKey, botKey, label] of [
-      ["settingTableSendFree", "tableSendFreeTableId", "tableSendFreeBot", "自由市场读表发消息"],
-      ["settingTableSendService", "tableSendServiceTableId", "tableSendServiceBot", "客服读表发消息"],
+    for (const [enabled, tableKey, botKey, label, panel] of [
+      ["settingTableSendFree", "tableSendFreeTableId", "tableSendFreeBot", "自由市场读表发消息", "table-free"],
+      ["settingTableSendService", "tableSendServiceTableId", "tableSendServiceBot", "客服读表发消息", "table-service"],
     ]) {
       if (!draft[enabled]) continue;
-      if (!draft[tableKey]) { toast(`「${label}」需要选择一张飞书表`); return; }
-      if (!draft[botKey]) { toast(`「${label}」需要选择读写表使用的机器人`); return; }
+      if (!draft[tableKey]) { showSettingsError(panel, `「${label}」需要选择一张飞书表`, `[data-${panel === "table-free" ? "table-send-free" : "table-send-service"}-table-id]`); return; }
+      if (!draft[botKey]) { showSettingsError(panel, `「${label}」需要选择读写表使用的机器人`, `[data-${panel === "table-free" ? "table-send-free" : "table-send-service"}-bot]`); return; }
     }
-    // 各功能的作用范围：开启的功能至少选一项；用到「白名单的群聊」时必须选用一份白名单
     const emptyScope = FEATURES.find((feature) => feature.scope && draft[feature.key] && !draft[feature.scope].length);
-    if (emptyScope) { toast(`「${emptyScope.title}」需要选择至少一项作用范围`); return; }
+    if (emptyScope) { showSettingsError(emptyScope.panel, `「${emptyScope.title}」需要选择至少一项作用范围`, `[data-scope-for="${emptyScope.scope}"]`); return; }
     const needsWhitelist = FEATURES.find((feature) => feature.scope && draft[feature.key] && draft[feature.scope].includes("whitelistGroups"));
-    if (needsWhitelist && !draft.whitelistId) { toast(`「${needsWhitelist.title}」选择了「白名单的群聊」，需要先为这个分组选择一份白名单`); return; }
+    if (needsWhitelist && !draft.whitelistId) { showSettingsError(needsWhitelist.panel, `「${needsWhitelist.title}」选择了「白名单的群聊」，需要先为这个分组选择一份白名单`); return; }
+    const workspaceId = currentWorkspaceId;
+    const body = JSON.stringify({ settings: draft });
+    const revision = draftRevision;
+    settingsSaving = true;
+    updateSettingsButtons();
     run(async () => {
-      draft = await api(`/api/workspaces/${currentWorkspaceId}/settings`, { method: "PUT", body: JSON.stringify({ settings: draft }) });
-      renderGroupSettings();
-      $("settingsSaved").textContent = "已保存";
-    }, "设置已保存");
+      const settings = await api(`/api/workspaces/${workspaceId}/settings`, { method: "PUT", body });
+      if (currentWorkspaceId !== workspaceId) return;
+      const changedDuringSave = draftRevision !== revision;
+      if (!changedDuringSave) {
+        draft = settings;
+        pruneDraftNewFriendMembers();
+      }
+      renderGroupSettings(true);
+      if (!changedDuringSave) {
+        $("settingsSaved").textContent = "已保存";
+        $("settingsSaved").dataset.tone = "success";
+      } else markDirty();
+      await loadNewFriendRecords();
+    }, "设置已保存").finally(() => { settingsSaving = false; updateSettingsButtons(); });
   });
 
   // ---------- 模板 ----------
@@ -710,6 +1304,12 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     event.preventDefault();
     const name = $("templateName").value.trim();
     if (!name) return;
+    const reportError = aiUsageReportError(draft);
+    if (reportError) { toast(reportError.message); return; }
+    const greetingError = newFriendGreetingError(draft);
+    if (greetingError) { toast(greetingError); return; }
+    const resultTargetError = newFriendResultTargetError(draft);
+    if (resultTargetError) { toast(resultTargetError); return; }
     run(async () => {
       await api("/api/setting-templates", { method: "POST", body: JSON.stringify({ name, settings: draft }) });
       $("templateDialog").close();
@@ -734,7 +1334,9 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     const chosen = $("loadTemplateForm").querySelector("input[name=template]:checked");
     const item = templates.find((x) => x.id === Number(chosen?.value));
     if (!item) return;
-    draft = item.settings;
+    draft = JSON.parse(JSON.stringify(item.settings));
+    // 模板可以载入其他分组，固定成员只保留当前分组的账号
+    pruneDraftNewFriendMembers();
     // 模板里引用的资产可能已经被删除，载入时把找不到的清空
     for (const feature of FEATURES) {
       if (feature.assetKey && !assets.some((asset) => String(asset.id) === String(draft[feature.assetKey]) && asset.kind === feature.kind)) {
@@ -743,20 +1345,33 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     }
     // 模板里选用的白名单也一样
     if (draft.whitelistId && !whitelistOptions.some((item) => String(item.id) === String(draft.whitelistId))) draft.whitelistId = 0;
-    // 读表发消息引用的机器人可能已经被删除，载入时把找不到的清空
-    for (const key of ["tableSendFreeBot", "tableSendServiceBot"]) {
-      if (draft[key] && !assets.some((asset) => String(asset.id) === String(draft[key]) && asset.kind === "feishu")) draft[key] = 0;
+    // 模板引用的机器人不可用时清空选择，提醒群随机器人一起清空
+    let missingResultBot = false;
+    for (const key of ["tableSendFreeBot", "tableSendServiceBot", "newFriendTableBot", "newFriendResultBot"]) {
+      if (draft[key] && !assets.some((asset) => String(asset.id) === String(draft[key]) && asset.kind === "feishu")) {
+        draft[key] = 0;
+        if (key === "newFriendResultBot") { draft.newFriendResultChat = ""; missingResultBot = true; }
+      }
+    }
+    const reportBot = assets.find((asset) => asset.kind === "feishu" && Number(asset.id) === Number(draft.aiUsageReportBot));
+    const missingReportBot = !reportBot && !!(draft.aiUsageReportBot || draft.aiUsageReportChat || draft.aiUsageReportChatName);
+    if (!reportBot) {
+      draft.aiUsageReportBot = 0;
+      draft.aiUsageReportChat = "";
+      draft.aiUsageReportChatName = "";
     }
     // 选用的飞书表可能已经被删除，载入时把找不到的清空
-    for (const [tableKey, urlKey] of [["skuTableId", "skuTableUrl"], ["tableSendFreeTableId", "tableSendFreeUrl"], ["tableSendServiceTableId", "tableSendServiceUrl"]]) {
+    for (const [tableKey, urlKey] of [["skuTableId", "skuTableUrl"], ["tableSendFreeTableId", "tableSendFreeUrl"], ["tableSendServiceTableId", "tableSendServiceUrl"], ["newFriendTableId", "newFriendTableUrl"]]) {
       if (draft[tableKey] && !assets.some((asset) => String(asset.id) === String(draft[tableKey]) && asset.kind === "table")) {
         draft[tableKey] = 0;
         draft[urlKey] = "";
       }
     }
-    renderGroupSettings();
+    renderGroupSettings(true);
     markDirty();
     $("loadTemplateDialog").close();
+    const missingTargets = [missingResultBot ? "流程结果提醒" : "", missingReportBot ? "采用率日报" : ""].filter(Boolean);
+    if (missingTargets.length) toast(`模板中的${missingTargets.join("和")}机器人不可用，请重新选择机器人和飞书群`);
   });
   ["closeLoadTemplateDialog", "cancelLoadTemplate"].forEach((id) => $(id).addEventListener("click", () => $("loadTemplateDialog").close()));
 
@@ -1099,10 +1714,24 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   // ---------- 页面切换时加载对应的数据 ----------
   // 进入分组设置页时，加载这个分组自己的设置
   function openGroupSettings(workspaceId) {
-    if (!workspaceId) { draft = null; currentWorkspaceId = null; renderGroupSettings(); return; }
+    document.body.classList.add("group-settings-open");
+    workspaceId = Number(workspaceId) || null;
+    if (!workspaceId) { draft = null; currentWorkspaceId = null; workspaceSettingsRequest += 1; renderGroupSettings(); return; }
+    // 返回同一分组保留未保存的草稿；切换分组先禁用保存，不能保存上一组的数据。
+    if (workspaceId === currentWorkspaceId && draft) { loadAssets().catch(() => {}); return; }
     if (workspaceId !== currentWorkspaceId) {
       currentWorkspaceId = workspaceId;
+      activeSettingsPanel = "whitelist";
+      activeNewFriendTab = "config";
+      quickInputCount = 0;
+      draftRevision = 0;
+      settingsSaving = false;
+      settingsError = null;
       draft = null;
+      $("settingsSaved").textContent = "";
+      $("settingsSaved").dataset.tone = "";
+      $("loadTemplateDialog").close();
+      $("templateDialog").close();
       renderGroupSettings();
     }
     // 资产列表用于各个功能的资产下拉框；读取失败不影响设置本身
@@ -1123,11 +1752,13 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   });
 
   document.addEventListener("workspaces:loaded", () => {
-    // 分组列表有变化时，刷新分组设置页里的账号列表
+    // 分组列表有变化时，刷新账号列表并清除被移走账号的草稿选择
+    pruneDraftNewFriendMembers();
     if ($("page-group-settings").hidden === false) renderGroupSettings();
   });
   // 进入某个页面时加载它需要的数据
   function loadPage(page, workspaceId) {
+    document.body.classList.toggle("group-settings-open", page === "group-settings");
     if (page === "assets") run(loadAssets);
     if (page === "whitelists") run(async () => { await loadAssets(); await loadWhitelists(); });
     if (page === "general") run(loadRuntimeUrl);

@@ -10,9 +10,18 @@ from typing import Any
 
 from .db import Database, now_ts
 
+DEFAULT_NEW_FRIEND_GROUP_GREETING = "咱们以后找货买货都在群里讨论哈~"
+NEW_FRIEND_GROUP_GREETING_MAX_LENGTH = 4000
+
 # 新分组的初始设置：所有开关默认关闭，由使用者按需打开
 DEFAULT_SETTINGS: dict[str, Any] = {
     "settingAi": False,
+    # AI 采用率日报独立于建议回复开关，按北京时间每天汇总前一天
+    "settingAiUsageReport": False,
+    "aiUsageReportTime": "09:00",
+    "aiUsageReportBot": 0,
+    "aiUsageReportChat": "",
+    "aiUsageReportChatName": "",
     "settingSku": False,
     "settingNotify": False,
     # 各功能选用的资产。AI 建议回复使用通用设置里的 AI Runtime 地址，不需要选资产
@@ -50,6 +59,18 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "joinGuideKeywords": ["怎么进群", "进贸易群", "怎么加群贸易", "如何进群", "怎么加入贸易群", "贸易群怎么进", "侠客联盟"],
     # 要发送的两张图片（data/media 里的文件名），按顺序发送
     "joinGuideImages": ["join-group-guide-1.png", "join-group-guide-2.png"],
+    # 新好友对话流程固定；建群后的入群招呼语可单独编辑
+    "settingNewFriend": False,
+    "newFriendAsset": 0,
+    "newFriendGroupGreeting": DEFAULT_NEW_FRIEND_GROUP_GREETING,
+    # 每个本系统账号选用的企微内部成员，不是飞书成员：{账号ID字符串: [{userId, name}]}
+    "newFriendMembers": {},
+    "newFriendTableId": 0,
+    "newFriendTableUrl": "",
+    "newFriendTableBot": 0,
+    # 三种流程结束结果共用一个飞书群；两项都空时不发提醒
+    "newFriendResultBot": 0,
+    "newFriendResultChat": "",
     # 这个分组选用的白名单（白名单的 ID）。为空表示不使用白名单
     "whitelistId": "",
     # 各功能的作用范围，见 SCOPE_OPTIONS
@@ -73,8 +94,8 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 # 新分组默认带的快捷输入
 DEFAULT_QUICK_INPUTS = ["您好，欢迎咨询。请问有什么可以帮您？", "收到，我先为您核实一下订单信息，请稍等。", "您的反馈已记录，我们会尽快跟进处理。"]
 
-BOOL_KEYS = ("settingAi", "settingSku", "settingNotify", "notifyAtMembers", "notifyAtOwner",
-             "settingTableSendFree", "settingTableSendService", "settingJoinGuide")
+BOOL_KEYS = ("settingAi", "settingAiUsageReport", "settingSku", "settingNotify", "notifyAtMembers", "notifyAtOwner",
+             "settingTableSendFree", "settingTableSendService", "settingJoinGuide", "settingNewFriend")
 
 # 功能的作用范围。全部群聊和白名单的群聊互斥：处理全部群聊时用不到白名单
 SCOPE_PRIVATE = "private"
@@ -92,13 +113,14 @@ SCOPED_FEATURES = (
     ("settingNotify", "notifyScope", "消息群提醒"),
 )
 
-# 设置里选用飞书表的三个地方：(功能开关, 选用的飞书表资产 ID, 保存时同步的表地址, 功能名称)。
+# 设置里选用飞书表的地方：(功能开关, 选用的飞书表资产 ID, 保存时同步的表地址, 功能名称)。
 # 表地址不在页面上填写：保存设置时按选中的飞书表资产填进地址键；各运行时再按资产 ID 读取最新地址。
 # 用哪个机器人读写这张表由各自旁边的机器人下拉框决定，和飞书表资产无关
 TABLE_REFS = (
     ("settingSku", "skuTableId", "skuTableUrl", "SKU 补全"),
     ("settingTableSendFree", "tableSendFreeTableId", "tableSendFreeUrl", "自由市场读表发消息"),
     ("settingTableSendService", "tableSendServiceTableId", "tableSendServiceUrl", "客服读表发消息"),
+    ("settingNewFriend", "newFriendTableId", "newFriendTableUrl", "新好友"),
 )
 
 
@@ -120,6 +142,18 @@ def scope_error(settings: dict[str, Any]) -> str:
     for switch, scope_key, label in SCOPED_FEATURES:
         if settings[switch] and SCOPE_WHITELIST_GROUPS in settings[scope_key]:
             return f"「{label}」的作用范围包含「白名单的群聊」，需要先为这个分组选择一份白名单"
+    return ""
+
+
+def new_friend_greeting_error(settings: dict[str, Any]) -> str:
+    """入群招呼语只在功能开启时必填；不截断或替换用户输入。"""
+    if not settings["settingNewFriend"]:
+        return ""
+    greeting = settings["newFriendGroupGreeting"]
+    if not greeting.strip():
+        return "「新好友」需要填写入群招呼语"
+    if len(greeting) > NEW_FRIEND_GROUP_GREETING_MAX_LENGTH:
+        return f"「新好友」入群招呼语最多{NEW_FRIEND_GROUP_GREETING_MAX_LENGTH}字"
     return ""
 
 
@@ -148,6 +182,9 @@ def clean_settings(value: dict[str, Any] | None) -> dict[str, Any]:
     for key in ("skuAsset", "notifyAsset", "notifyChat", "skuModel", "skuTableAsset", "skuTableUrl", "skuNotifyAsset", "skuNotifyChat",
                 "tableSendFreeUrl", "tableSendServiceUrl", "joinGuideWelcomeKeyword"):
         result[key] = str(result[key] or "")
+    result["aiUsageReportBot"] = int(result["aiUsageReportBot"] or 0)
+    for key in ("aiUsageReportTime", "aiUsageReportChat", "aiUsageReportChatName"):
+        result[key] = str(result[key] or "").strip()
     result["skuTableAsset"] = int(result["skuTableAsset"] or 0)
     result["skuNotifyAsset"] = int(result["skuNotifyAsset"] or 0)
     result["whitelistId"] = int(result["whitelistId"] or 0)
@@ -156,6 +193,21 @@ def clean_settings(value: dict[str, Any] | None) -> dict[str, Any]:
     result["joinGuideKeywords"] = [str(item).strip() for item in result["joinGuideKeywords"] if str(item).strip()]
     result["joinGuideImages"] = [str(item).strip() for item in result["joinGuideImages"] if str(item).strip()]
     result["tableSendServiceBot"] = int(result["tableSendServiceBot"] or 0)
+    for key in ("newFriendAsset", "newFriendTableBot", "newFriendResultBot"):
+        result[key] = int(result[key] or 0)
+    result["newFriendTableUrl"] = str(result["newFriendTableUrl"] or "").strip()
+    result["newFriendResultChat"] = str(result["newFriendResultChat"] or "").strip()
+    # 只有缺键时用默认招呼语；显式空值保留为空，交由保存接口校验。
+    greeting = value.get("newFriendGroupGreeting", DEFAULT_NEW_FRIEND_GROUP_GREETING)
+    result["newFriendGroupGreeting"] = "" if greeting is None else str(greeting)
+    members = result["newFriendMembers"]
+    result["newFriendMembers"] = {}
+    for account_id, selected in (members.items() if isinstance(members, dict) else []):
+        chosen = {}
+        for item in selected if isinstance(selected, list) else []:
+            if isinstance(item, dict) and (user_id := str(item.get("userId") or "").strip()):
+                chosen[user_id] = {"userId": user_id, "name": str(item.get("name") or user_id).strip()}
+        result["newFriendMembers"][str(account_id)] = list(chosen.values())
     for _, table_key, _, _ in TABLE_REFS:
         result[table_key] = int(result[table_key] or 0)
     for _, scope_key, _ in SCOPED_FEATURES:
@@ -199,6 +251,22 @@ def load_settings(db: Database, workspace_id: int | None, with_whitelist: bool =
         from .whitelist import load_group_ids
         settings["_whitelist"] = load_group_ids(db, settings["whitelistId"])
     return settings
+
+
+def prune_new_friend_members(db: Database, workspace_id: int) -> None:
+    """账号移组后清除原分组为它选的固定成员，保留其余设置原文。"""
+    row = db.query_one("SELECT settings FROM workspaces WHERE id = ?", (workspace_id,))
+    if not row or not row["settings"]:
+        return
+    settings = json.loads(row["settings"])
+    members = settings.get("newFriendMembers") or {}
+    account_ids = {str(item["account_id"]) for item in db.query_all(
+        "SELECT account_id FROM workspace_accounts WHERE workspace_id = ?", (workspace_id,))}
+    kept = {key: value for key, value in members.items() if key in account_ids}
+    if kept != members:
+        settings["newFriendMembers"] = kept
+        db.execute("UPDATE workspaces SET settings = ? WHERE id = ?",
+                   (json.dumps(settings, ensure_ascii=False), workspace_id))
 
 
 def workspace_settings_for_account(db: Database, account_id: int | str, with_whitelist: bool = False) -> dict[str, Any]:
