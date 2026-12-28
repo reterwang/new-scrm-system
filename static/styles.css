@@ -827,7 +827,6 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 .new-friend-account .column-row { justify-content: space-between; }
 .new-friend-account strong { font-size: 13px; }
 .new-friend-selected { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
-.new-friend-member-picker { flex-wrap: nowrap; margin-top: 6px; }
 .new-friend-members { align-items: start; }
 .new-friend-records > .column-row { justify-content: space-between; }
 .new-friend-records .table-wrap { margin-top: 10px; }
@@ -946,6 +945,14 @@ svg { display: block; width: 18px; height: 18px; fill: none; stroke: currentColo
 #page-group-settings .new-friend-account { padding: 12px; }
 #page-group-settings .new-friend-account .column-row { flex-wrap: wrap; }
 #page-group-settings .new-friend-account strong { overflow-wrap: anywhere; }
+#page-group-settings .new-friend-selected .mention-chip { max-width: 100%; }
+#page-group-settings .new-friend-selected .mention-chip > span { min-width: 0; overflow-wrap: anywhere; }
+#page-group-settings .new-friend-selected .mention-chip button { flex: 0 0 auto; }
+#page-group-settings .new-friend-member-id { display: block; color: var(--muted); font-family: var(--mono); font-size: 11px; overflow-wrap: anywhere; }
+#page-group-settings .new-friend-member-preview { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: 8px; }
+#page-group-settings .new-friend-member-preview > div { flex: 1; min-width: 0; }
+#page-group-settings .new-friend-member-preview .field-empty { margin: 6px 0 0; }
+#page-group-settings .new-friend-account button:disabled { opacity: .55; }
 #page-group-settings .new-friend-records .table-wrap { max-width: 100%; }
 #page-group-settings .new-friend-records .account-table { min-width: 1100px; table-layout: fixed; }
 #page-group-settings .new-friend-records :is(th, td) { padding: 14px 12px; vertical-align: top; }

@@ -166,13 +166,14 @@ def set_workspace_accounts(workspace_id: int, body: WorkspaceMembers, request: R
                    (account_id, workspace_id, now))
     # 账号离开分组后，分组设置里为它指定的「@ 账号所有者」随之取消；账号重新加入后需要重新指定。
     # 账号可能是从别的分组移过来的，所以每个分组都按它现在实际有的账号清理
-    from .settings import prune_new_friend_members
+    from .settings import prune_ai_usage_report_accounts, prune_new_friend_members
     for row in db.query_all("SELECT id FROM workspaces"):
         workspace = int(row["id"])
         members = [int(item["account_id"]) for item in db.query_all(
             "SELECT account_id FROM workspace_accounts WHERE workspace_id = ?", (workspace,))]
         drop_notify_owners(db, workspace, members)
         prune_new_friend_members(db, workspace)
+        prune_ai_usage_report_accounts(db, workspace)
     return {"ok": True}
 
 
@@ -271,35 +272,56 @@ def send_image(body: SendImages, request: Request):
     return {"ok": True}
 
 
+def reply_group_members(db: Database, conversation_id: str, account: dict,
+                        required_ids: list[str] | None = None) -> list[dict]:
+    """选人和发送共用一分钟的成员缓存，新加入的成员可立即重新查询。"""
+    now = now_ts()
+    cached = db.query_all(
+        "SELECT user_id, name, updated_at FROM group_members WHERE conversation_id = ?",
+        (conversation_id,))
+    if cached and min(row["updated_at"] for row in cached) >= now - 60:
+        cached_ids = {row["user_id"] for row in cached}
+        if not required_ids or set(required_ids) <= cached_ids:
+            return [{"userId": row["user_id"], "name": row["name"]} for row in cached]
+    items = wecom.group_members(account["node_ip"], account["client_id"],
+                                account["wecom_conversation_id"], account["http_port"])
+    refreshed_at = now_ts()
+    # 一次提交整批成员，避免逐成员提交拖慢回调和发送。
+    with db.transaction() as connection:
+        previous = {row["user_id"]: row["name"] for row in connection.execute(
+            "SELECT user_id, name FROM group_members WHERE conversation_id = ?", (conversation_id,))}
+        connection.execute("DELETE FROM group_members WHERE conversation_id = ?", (conversation_id,))
+        connection.executemany(
+            "INSERT OR REPLACE INTO group_members (conversation_id, user_id, name, updated_at) VALUES (?, ?, ?, ?)",
+            [(conversation_id, member["userId"], member["name"], refreshed_at) for member in items])
+        if previous != {member["userId"]: member["name"] for member in items}:
+            connection.execute("UPDATE conversations SET message_version = message_version + 1 "
+                               "WHERE conversation_id = ?", (conversation_id,))
+    return items
+
+
 @router.get("/conversations/{conversation_id}/members")
 def conversation_members(conversation_id: str, request: Request):
     """群聊的成员列表，用于 @ 时选择成员。"""
     db = get_db(request)
     account = conversation_account(db, conversation_id)
     try:
-        items = wecom.group_members(account["node_ip"], account["client_id"], account["wecom_conversation_id"], account["http_port"])
+        items = reply_group_members(db, conversation_id, account)
     except wecom.WelingError as exc:
         raise HTTPException(502, f"获取群成员失败：{exc}") from exc
-    # 缓存一份，显示消息里 @ 了谁时不用再查微灵。缓存按内部会话标识存放，每个账号各一份
-    now = now_ts()
-    db.execute("DELETE FROM group_members WHERE conversation_id = ?", (conversation_id,))
-    for member in items:
-        db.execute("INSERT OR REPLACE INTO group_members (conversation_id, user_id, name, updated_at) VALUES (?, ?, ?, ?)",
-                   (conversation_id, member["userId"], member["name"], now))
     return {"items": items}
 
 
 def send_mentioned_reply(db: Database, conversation_id: str, account: dict,
                          content: str, user_ids: list[str]) -> tuple[str, str]:
     """发送并保存实际带 @ 的正文，由调用方持有会话发送锁。"""
-    member_ids = {member["userId"] for member in wecom.group_members(
-        account["node_ip"], account["client_id"], account["wecom_conversation_id"], account["http_port"])}
+    members = reply_group_members(db, conversation_id, account, user_ids)
+    member_ids = {member["userId"] for member in members}
     at_list = [user_id for user_id in dict.fromkeys(user_ids) if user_id in member_ids]
     if not at_list:
         raise HTTPException(400, "要 @ 的成员不在群里")
     # 名称在外发前查好，避免发出后因查询失败而丢掉成功进度。
-    names = {row["user_id"]: row["name"] for row in db.query_all(
-        "SELECT user_id, name FROM group_members WHERE conversation_id = ?", (conversation_id,))}
+    names = {member["userId"]: member["name"] for member in members}
     for user_id in at_list:
         if not names.get(user_id):
             member = wecom.lookup_user(account["node_ip"], int(account["client_id"]), user_id)
@@ -330,6 +352,32 @@ def send_text_with_mentions(body: SendTextWithMentions, request: Request):
     return {"ok": True, "messageId": message_id}
 
 
+def reply_result(db: Database, conversation_id: str, message_ids: list[str]) -> dict:
+    """发送后只返回当前会话的状态，工作台不用等待整个分组刷新。"""
+    from .chat_api import format_time
+
+    row = db.query_one(
+        "SELECT c.conversation_id, c.message_version, c.last_message, c.last_message_at, "
+        "(SELECT direction FROM messages WHERE conversation_id = c.conversation_id "
+        "AND direction IN ('in', 'out') ORDER BY id DESC LIMIT 1) AS last_direction, "
+        "(SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.conversation_id "
+        "AND m.direction = 'in' AND m.received_at > COALESCE(c.last_read_at, 0) "
+        "AND NOT EXISTS (SELECT 1 FROM accounts sender WHERE COALESCE(sender.user_id, '') != '' "
+        "AND sender.user_id = m.sender_id)) AS unread "
+        "FROM conversations c WHERE c.conversation_id = ?", (conversation_id,))
+    result = {"ok": True, "messageIds": message_ids}
+    if row:
+        pending = row["last_direction"] == "in"
+        unread = row["unread"] if pending else 0
+        result["conversation"] = {
+            "id": conversation_id, "messageVersion": row["message_version"],
+            "preview": row["last_message"] or "", "lastMessageAt": row["last_message_at"] or 0,
+            "time": format_time(row["last_message_at"]), "pending": pending,
+            "unread": unread, "rawUnread": unread,
+        }
+    return result
+
+
 @router.post("/send/reply")
 def send_reply(body: SendReply, request: Request):
     """一次提交文字、图片和建议来源，每一步成功后保存进度。"""
@@ -351,7 +399,7 @@ def send_reply(body: SendReply, request: Request):
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
         if operation["state"] == "sent":
-            return {"ok": True, "messageIds": operation["message_ids"]}
+            return reply_result(db, body.conversationId, operation["message_ids"])
         if operation["state"] != "new":
             raise HTTPException(409, "这次发送已有成功内容或结果待确认，请先查看聊天记录，勿重复发送。")
         ai_reply_usage.start_send(db, body.operationId)
@@ -389,7 +437,7 @@ def send_reply(body: SendReply, request: Request):
             ai_reply_usage.finish_send(db, body.operationId, error=str(exc), uncertain=True)
             raise
     operation = ai_reply_usage.operation(db, body.operationId)
-    return {"ok": True, "messageIds": operation["message_ids"]}
+    return reply_result(db, body.conversationId, operation["message_ids"])
 
 
 @router.post("/upload")

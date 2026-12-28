@@ -109,6 +109,15 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_conversations_id_account
 CREATE INDEX IF NOT EXISTS idx_conversations_account
     ON conversations (account_id, last_message_at);
 
+-- 工作台缓存修订号与业务改动同事务提交；无变化的后台写入不推进修订号。
+-- 不关联外键，保留删除会话的修订号，避免同 ID 重建时命中旧缓存。
+-- 触发器在 Database.initialize 补齐旧库字段后安装。
+CREATE TABLE IF NOT EXISTS workbench_conversation_revisions (
+    conversation_id TEXT PRIMARY KEY,
+    view_revision INTEGER NOT NULL DEFAULT 0,
+    message_revision INTEGER NOT NULL DEFAULT 0
+);
+
 -- 消息：按「账号 + message_id」去重，raw_json 保留原始报文。
 -- 两个账号在同一个群里会收到同一条消息（message_id 相同），它们各存一份；
 -- 一个账号里的同一条消息（例如工作台发出后微灵又回调一次）只存一份
@@ -151,6 +160,12 @@ CREATE INDEX IF NOT EXISTS idx_messages_conversation_status
 -- 图片下载完成时按「账号 + message_id」找到那条消息，把文件名写回去
 CREATE INDEX IF NOT EXISTS idx_messages_account_message
     ON messages (account_id, message_id);
+-- 列表缓存冷加载按账号读取；增量更新按账号和一批变化会话定位消息元数据。
+CREATE INDEX IF NOT EXISTS idx_messages_account_conversation_id
+    ON messages (account_id, conversation_id, id);
+-- 补查群名时判断显示名是否误用了发送者 ID，不扫描整个群的历史。
+CREATE INDEX IF NOT EXISTS idx_messages_conversation_sender
+    ON messages (conversation_id, sender_id);
 
 -- 群成员：第一次查询后缓存，用于 @ 时选择成员和显示消息里 @ 了谁
 CREATE TABLE IF NOT EXISTS group_members (
@@ -556,11 +571,16 @@ CREATE TABLE IF NOT EXISTS ai_reply_feedback_outbox (
 CREATE INDEX IF NOT EXISTS idx_ai_reply_feedback_ready
     ON ai_reply_feedback_outbox(state, next_attempt_at, created_at);
 
--- 每分组每天一份采用率日报，内容和通知目标在登记时冻结。
+-- 定时日报按账号每天一份；手动推送按独立请求登记，不占用定时日报。
 CREATE TABLE IF NOT EXISTS ai_usage_report_outbox (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     workspace_id INTEGER NOT NULL,
     workspace_name TEXT NOT NULL,
+    account_id INTEGER NOT NULL DEFAULT 0,
+    account_name TEXT NOT NULL DEFAULT '',
+    report_kind TEXT NOT NULL DEFAULT 'daily',
+    range_start REAL NOT NULL DEFAULT 0,
+    range_end REAL NOT NULL DEFAULT 0,
     report_date TEXT NOT NULL,
     report_time TEXT NOT NULL DEFAULT '09:00',
     bot_asset_id INTEGER NOT NULL DEFAULT 0,
@@ -578,7 +598,18 @@ CREATE TABLE IF NOT EXISTS ai_usage_report_outbox (
     message_id TEXT NOT NULL DEFAULT '',
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
-    UNIQUE(workspace_id,report_date)
+    UNIQUE(request_id)
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_ai_usage_report_daily
+    ON ai_usage_report_outbox(workspace_id,account_id,report_date) WHERE report_kind='daily';
 CREATE INDEX IF NOT EXISTS idx_ai_usage_report_ready
     ON ai_usage_report_outbox(status,next_attempt_at,id);
+-- 保存未来的定时推送时点，启用后不立即补发已经过点的日报。
+CREATE TABLE IF NOT EXISTS ai_usage_report_schedule (
+    workspace_id INTEGER NOT NULL,
+    account_id INTEGER NOT NULL,
+    config_key TEXT NOT NULL,
+    scheduled_since REAL NOT NULL,
+    next_due_at REAL NOT NULL,
+    PRIMARY KEY(workspace_id,account_id)
+);

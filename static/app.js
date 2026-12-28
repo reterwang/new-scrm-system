@@ -1,10 +1,11 @@
 // 工作台由链接里的 workspace 参数确定；账号、会话和配置都从后端读取。
 const params = new URLSearchParams(location.search);
 const requestedSlug = params.get("workspace") || "";
-// 通知卡片的链接会带上要打开的会话。conversation 是本系统内部的会话标识（见下面的 locateRequested）
-let requestedConversation = params.get("conversation") || "";
+// 通知链接首次打开时定位指定会话；刷新页面则回到未选择会话的状态。
+const pageReloaded = performance.getEntriesByType("navigation")[0]?.type === "reload";
+let requestedConversation = pageReloaded ? "" : (params.get("conversation") || "");
 // 新的通知卡片链接还带上 account（这个会话属于哪个账号），可以精确定位
-let requestedAccount = params.get("account") ? Number(params.get("account")) : null;
+let requestedAccount = requestedConversation && params.get("account") ? Number(params.get("account")) : null;
 // 链接里的会话在几个账号下都有、需要客服选择时，记下这些候选；选定之前不打开别的会话，也不记已读
 let accountChoices = null;
 // 客服取消了上面的选择（或者链接指向的会话在指定的账号下找不到）：保持不选中会话的状态，
@@ -30,26 +31,15 @@ const escapeHtml = (value) => String(value).replace(/[&<>"']/g, (char) => ({ "&"
 const currentTime = () => new Intl.DateTimeFormat("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false }).format(new Date());
 const TONES = ["avatar--b", "avatar--c", "avatar--d", "avatar--e"];
 
-// 会话类型按工作台记录在当前标签页里，刷新后继续使用。
-const typeFilterKey = `qimu:workbench:${requestedSlug}:type-filter`;
-function savedTypeFilter() {
-  try {
-    const value = sessionStorage.getItem(typeFilterKey);
-    if (["group", "private", ""].includes(value)) return value;
-  } catch {}
-  return null;
-}
-const initialTypeFilter = savedTypeFilter();
-const keepTypeOnReload = initialTypeFilter !== null && performance.getEntriesByType("navigation")[0]?.type === "reload";
+// 每次打开或刷新都默认显示全部会话，等待客服手动选择。
 // 会话列表一次显示的条数；滚到底部时每次再增加这么多条。
 const LIST_PAGE = 60;
-const state = { accountId: null, conversationId: null, filter: "all", typeFilter: initialTypeFilter ?? "group", search: "", files: [], mentions: [], suggestionId: "",
+const state = { accountId: null, conversationId: null, filter: "all", typeFilter: "", search: "", files: [], mentions: [], suggestionId: "",
   listCount: LIST_PAGE };
 let conversationListMarkup = "";
 
 function setTypeFilter(type) {
   state.typeFilter = type;
-  try { sessionStorage.setItem(typeFilterKey, type); } catch {}
 }
 // 会话类型筛选：左侧的三个图标，全部对话、群聊、私聊。始终选中其中一项。
 // 选中的那项高亮；列表里只显示群聊或私聊，选「全部对话」时显示混合列表
@@ -64,30 +54,40 @@ const TYPE_FILTERS = [
 const messageCache = new Map();
 // 正在读取消息的会话，避免同一个会话重复请求
 const messageLoading = new Set();
-// 读取消息时用来辨认结果的序号：切换会话后，晚到的旧结果不会被显示
-let messageRequest = 0;
+// 发送成功时若旧读取尚未返回，等它结束后再读取一次，旧结果不覆盖新消息。
+const messageReloading = new Set();
 
-async function loadMessages(conversation) {
-  if (!conversation || messageLoading.has(conversation.id)) return;
+async function loadMessages(conversation, force = false) {
+  if (!conversation) return;
+  if (messageLoading.has(conversation.id)) {
+    if (force) messageReloading.add(conversation.id);
+    return;
+  }
   messageLoading.add(conversation.id);
-  const request = ++messageRequest;
-  // 记下这次读取对应的消息版本号
   const version = conversation.messageVersion;
+  let loaded = false;
   try {
     const data = await api(`/api/conversations/${encodeURIComponent(conversation.id)}/messages`);
+    if (messageReloading.has(conversation.id)) return;
     messageCache.set(conversation.id, { messages: data.messages, version });
+    loaded = true;
     // 定时刷新可能已经换了一批新的会话对象，这里按 ID 找到当前最新的那个，把消息接到它上面
     const latest = allConversations().find((item) => item.id === conversation.id) || conversation;
     latest.messages = data.messages;
-    // 只有仍然停留在同一个会话时才重新显示
-    if (request === messageRequest) renderMessages();
+    if (state.conversationId === conversation.id && document.visibilityState === "visible") renderMessages();
   } catch (error) {
-    if (request === messageRequest) {
+    if (!messageReloading.has(conversation.id) && state.conversationId === conversation.id && document.visibilityState === "visible") {
       $("messageScroller").innerHTML = `<div class="chat-empty"><strong>无法加载消息</strong><span>${escapeHtml(error.message)}</span></div>`;
       rendered = { conversation: null, key: "" };
     }
   } finally {
     messageLoading.delete(conversation.id);
+    const reload = messageReloading.delete(conversation.id);
+    const latest = allConversations().find((item) => item.id === conversation.id);
+    // 请求期间又来了新版本时，在释放读取标记后补读；失败则等下一轮刷新，不连续重试。
+    if (latest && (reload || (loaded && state.conversationId === latest.id && latest.messageVersion !== version))) {
+      loadMessages(latest);
+    }
   }
 }
 
@@ -109,9 +109,8 @@ let rendered = { conversation: null, key: "" };
 let toastTimer;
 const currentAccount = () => accounts.find((account) => account.id === state.accountId);
 const currentConversations = () => conversationsByAccount[state.accountId] || [];
-// 右侧显示的会话：就是选中的那个（state.conversationId）。选中哪个会话在打开页面、切换账号和切换筛选时决定：
-// 选中的会话还在左侧列表里就保持不变，不在的话选中列表里的第一个。
-// 「列表」是符合左侧筛选（群聊 / 私聊）的会话，所以停在「只看群聊」时，新来的私聊消息不会把右侧切过去
+// 只显示客服手动选择或通知链接指定的会话，不自动打开列表第一项。
+// 切换账号或筛选后选中的会话不再可见时清空选择，避免误记已读。
 const listedConversations = () => currentConversations().filter((item) => !state.typeFilter || item.conversationType === state.typeFilter);
 const currentConversation = () => currentConversations().find((item) => item.id === state.conversationId) || null;
 // 所有账号的全部会话，用来按会话 ID 找会话
@@ -121,14 +120,22 @@ const conversationUnread = (conversation) => conversation.conversationType === "
   && accounts.find((account) => account.id === conversation.accountId)?.hideGroupUnread
   ? 0 : (conversation.rawUnread ?? conversation.unread);
 
-async function api(path) {
-  const response = await fetch(path);
+// 工作台的条件请求只保存服务端原始数据，页面使用独立的会话对象。
+const workspaceResponses = new Map();
+async function api(path, conditional = false) {
+  const cached = conditional ? workspaceResponses.get(path) : null;
+  const response = await fetch(path, conditional ? {
+    cache: "no-store", headers: cached?.etag ? { "If-None-Match": cached.etag } : {},
+  } : undefined);
+  if (response.status === 304 && cached) return cached.data;
   if (!response.ok) {
     let message = `加载失败（${response.status}）`;
     try { message = (await response.json()).detail || message; } catch {}
     throw new Error(message);
   }
-  return response.json();
+  const data = await response.json();
+  if (conditional) workspaceResponses.set(path, { etag: response.headers.get("ETag"), data });
+  return data;
 }
 
 // 从后端加载工作台信息、账号和会话；保留用户当前所在的账号和会话
@@ -137,8 +144,8 @@ async function loadWorkspace() {
   const revision = workspaceRevision;
   const request = ++workspaceRequest;
   const result = await Promise.all([
-    api(`/api/workspace/${encodeURIComponent(requestedSlug)}`),
-    api(`/api/workspace/${encodeURIComponent(requestedSlug)}/conversations`),
+    api(`/api/workspace/${encodeURIComponent(requestedSlug)}`, true),
+    api(`/api/workspace/${encodeURIComponent(requestedSlug)}/conversations`, true),
   ]).catch((error) => {
     if (revision !== workspaceRevision || request !== workspaceRequest) return null;
     throw error;
@@ -149,26 +156,26 @@ async function loadWorkspace() {
   config = info.config || {};
   accounts = info.accounts.map((account) => ({ ...account, tone: TONES[account.id % TONES.length] }));
   conversationsByAccount = Object.fromEntries(accounts.map((account) => [account.id, []]));
-  for (const conversation of data.conversations) {
-    conversation.tone = TONES[(conversation.id.length) % TONES.length];
+  for (const item of data.conversations) {
+    const conversation = { ...item, suggestion: { ...item.suggestion }, tone: TONES[item.id.length % TONES.length] };
+    const loaded = messageCache.get(conversation.id);
+    if (loaded) conversation.messages = loaded.messages;
     if (conversationsByAccount[conversation.accountId]) {
       conversationsByAccount[conversation.accountId].push(conversation);
     }
   }
-  // 会话列表刷新后，已经加载过的消息要接到新的会话对象上，不必重新读取
-  for (const conversation of data.conversations) {
-    const loaded = messageCache.get(conversation.id);
-    if (loaded) conversation.messages = loaded.messages;
-  }
   // 链接里指定了会话时（例如从飞书通知卡片点进来），只在打开页面时定位一次，之后的定时刷新不再跳转
-  if (requestedConversation) locateRequested(data.conversations);
+  if (requestedConversation) locateRequested(allConversations());
   if (!accounts.some((account) => account.id === state.accountId)) state.accountId = accounts[0]?.id || null;
   // 链接里的会话在几个账号下都有、等客服选择，或者客服已经取消了选择：不选中任何会话，
   // 也就不会打开别的账号的会话、把没看过的会话记成已读
   if (accountChoices || choiceDismissed) { state.accountId = null; state.conversationId = null; return true; }
-  // 选中的会话不在左侧列表里时（第一次打开、它不属于当前筛选的类型），选中列表里的第一个。
-  // 选中的会话还在列表里时保持不变：新来的消息会改变列表的排序，右侧不能跟着跳走
-  if (!listedConversations().some((item) => item.id === state.conversationId)) state.conversationId = listedConversations()[0]?.id || null;
+  // 定时刷新只保留已有选择；会话消失或被筛掉时清空，不自动打开另一条。
+  if (state.conversationId && !listedConversations().some((item) => item.id === state.conversationId)) {
+    saveDraft();
+    state.conversationId = null;
+    restoreDraft();
+  }
   return true;
 }
 
@@ -186,11 +193,7 @@ function locateRequested(conversations) {
   if (!requested) return;
   const matchesType = (target) => !state.typeFilter || target.conversationType === state.typeFilter;
   const focus = (target) => {
-    // 新打开的通知链接可以展开全部。刷新旧链接时保留已经选好的类型。
-    if (!matchesType(target)) {
-      if (keepTypeOnReload) return;
-      setTypeFilter("");
-    }
+    if (!matchesType(target)) setTypeFilter("");
     state.accountId = target.accountId; state.conversationId = target.id;
   };
   if (requestedAccount !== null) {
@@ -208,8 +211,7 @@ function locateRequested(conversations) {
     if (exact) focus(exact);
     return;
   }
-  const candidates = conversations.filter((item) => item.wecomConversationId === requested
-    && (!keepTypeOnReload || matchesType(item)));
+  const candidates = conversations.filter((item) => item.wecomConversationId === requested);
   if (candidates.length === 1) { focus(candidates[0]); return; }
   if (candidates.length > 1) accountChoices = candidates;
 }
@@ -269,10 +271,14 @@ function clearPendingChoice() {
 function rerender() {
   renderListMenu();
   const account = currentAccount();
+  const conversation = currentConversation();
+  const canReply = !!account && !!conversation && !account.offline;
   $("activeAccountName").textContent = account ? `${account.name}${account.offline ? " · 未登录" : ""}` : "无账号";
-  $("replyText").disabled = !!account?.offline;
-  document.querySelector(".send-btn").disabled = !!account?.offline || sending.has(state.conversationId);
-  $("replyText").placeholder = account?.offline ? "该账号未登录，暂不能回复" : "输入消息，Enter 发送（需确认）";
+  $("replyText").disabled = !canReply;
+  document.querySelector(".send-btn").disabled = !canReply || sending.has(state.conversationId);
+  ["attachButton", "emojiButton", "quickReplyButton"].forEach((id) => { $(id).disabled = !canReply; });
+  $("detailsToggle").disabled = !conversation;
+  $("replyText").placeholder = !conversation ? "请先从左侧选择会话" : (account?.offline ? "该账号未登录，暂不能回复" : "输入消息，Enter 发送（需确认）");
   renderRail();
   renderMessages();
   // 列表在这里统一重画：右侧没有会话可显示时（例如这个账号下没有当前筛选类型的会话），列表也要换成这个账号的
@@ -380,11 +386,10 @@ for (const item of TYPE_FILTERS) {
   $(item.button).addEventListener("click", () => {
     setTypeFilter(state.typeFilter === item.type ? "" : item.type);
     resetList();
-    // 选中的会话还在列表里时保持不变（例如选中了一个群，再切到「只看群聊」）；
-    // 不在列表里时，跳到列表里的第一个会话
+    // 保留仍在列表中的会话，被筛掉时清空选择，不自动打开其他会话。
     if (!listedConversations().some((item) => item.id === state.conversationId)) {
       saveDraft();
-      state.conversationId = listedConversations()[0]?.id || null;
+      state.conversationId = null;
       restoreDraft();
     }
     renderTypeFilter();
@@ -572,6 +577,14 @@ function renderMessages() {
     }
   }
   if (!conversation || !account) {
+    $("contactName").textContent = "";
+    $("accountTag").textContent = "";
+    $("conversationState").textContent = "";
+    $("contextBody").replaceChildren();
+    $("contextPanel").hidden = true;
+    $("detailsToggle").setAttribute("aria-expanded", "false");
+    $("mentionButton").hidden = true;
+    closeMentionMenu();
     // 链接里的会话在几个账号下都有：正在等客服选择账号，或者客服已经取消了选择
     if (accountChoices || choiceDismissed) {
       $("messageScroller").innerHTML = `<div class="chat-empty"><strong>${accountChoices ? "请选择账号" : "未打开会话"}</strong><span>${accountChoices ? "这个会话在几个账号里都有记录，请先选择要打开哪个账号" : "可以从左侧选择账号和会话"}</span></div>`;
@@ -579,12 +592,13 @@ function renderMessages() {
       $("suggestion").hidden = true;
       return;
     }
-    // 选了只看群聊或只看私聊时，说明这个账号下没有这种类型的会话
     const typeLabel = TYPE_FILTERS.find((item) => item.type && item.type === state.typeFilter)?.label || "";
-    const empty = account && typeLabel
-      ? { title: `这个账号还没有${typeLabel}会话`, hint: "点左侧的「全部对话」图标可以显示全部会话" }
+    const empty = account
+      ? (listedConversations().length
+        ? { title: "未打开会话", hint: "" }
+        : { title: `这个账号还没有${typeLabel}会话`, hint: typeLabel ? "点左侧的「全部对话」图标可以显示全部会话" : "收到消息后会显示在左侧列表中" })
       : { title: workspace ? "此工作台还没有账号" : "工作台不存在", hint: "请在管理中台为它分配企微账号" };
-    $("messageScroller").innerHTML = `<div class="chat-empty"><strong>${empty.title}</strong><span>${empty.hint}</span></div>`;
+    $("messageScroller").innerHTML = `<div class="chat-empty"><strong>${empty.title}</strong>${empty.hint ? `<span>${empty.hint}</span>` : ""}</div>`;
     rendered = { conversation: null, key: "" };
     $("suggestion").hidden = true;
     return;
@@ -808,8 +822,8 @@ function openAccount(accountId) {
   saveDraft();
   resetList();
   state.accountId = accountId;
-  // 打开这个账号里符合左侧筛选的第一个会话，它一定在列表里
-  state.conversationId = listedConversations()[0]?.id || null;
+  // 切换账号只更新列表，等待客服手动打开会话。
+  state.conversationId = null;
   restoreDraft();
   rerender();
 }
@@ -1127,6 +1141,21 @@ function newReplyOperationId() {
   const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
+function updateAfterSend(conversation, result) {
+  // 发送前已经发出的工作台请求不能把发送后的状态覆盖回去。
+  workspaceRevision += 1;
+  const latest = allConversations().find((item) => item.id === conversation.id);
+  if (!latest) return;
+  if (result.conversation?.messageVersion >= latest.messageVersion) Object.assign(latest, result.conversation);
+  if (state.conversationId === latest.id && document.visibilityState === "visible") {
+    loadMessages(latest, true);
+    rerender();
+  } else {
+    messageCache.delete(latest.id);
+    if (messageLoading.has(latest.id)) messageReloading.add(latest.id);
+    renderTitle();
+  }
+}
 $("replyForm").addEventListener("submit", async (event) => {
   event.preventDefault();
   const conversation = currentConversation();
@@ -1151,7 +1180,7 @@ $("replyForm").addEventListener("submit", async (event) => {
   sending.add(conversation.id);
   document.querySelector(".send-btn").disabled = true;
   try {
-    await post("/api/send/reply", { conversationId: conversation.id, content: text, files: fileNames, atUserIds, suggestionId, operationId: operation.operationId });
+    const result = await post("/api/send/reply", { conversationId: conversation.id, content: text, files: fileNames, atUserIds, suggestionId, operationId: operation.operationId });
     replyOperations.delete(conversation.id);
     // 只清这次发起发送的会话（A）的草稿。发送期间可能已经切到了别的会话（B），
     // 那时输入框、图片和 @ 显示的是 B 的内容，不能动；A 仍在当前时才更新输入区
@@ -1180,12 +1209,12 @@ $("replyForm").addEventListener("submit", async (event) => {
     }
     // 状态由后台统一更新；本地只收起发送开始时的那条建议，不影响后来生成的新建议。
     hideSuggestion(conversation.id, sentSuggestionId);
-    await refresh().catch(() => {});
+    updateAfterSend(conversation, result);
   } catch (error) {
     showToast(error instanceof TypeError ? "发送失败，请检查网络连接后重试" : (error.message || "发送失败"));
   } finally {
     sending.delete(conversation.id);
-    document.querySelector(".send-btn").disabled = !!currentAccount()?.offline || sending.has(state.conversationId);
+    document.querySelector(".send-btn").disabled = !currentConversation() || !!currentAccount()?.offline || sending.has(state.conversationId);
   }
 });
 

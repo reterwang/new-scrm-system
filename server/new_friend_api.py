@@ -1,4 +1,4 @@
-"""分组的新好友通讯录与流程记录接口；清除记录不删除聊天。"""
+"""分组的新好友成员解析与流程记录接口；清除记录不删除聊天。"""
 from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query, Request
@@ -27,6 +27,29 @@ def account_members(workspace_id: int, account_id: int, request: Request):
         return {"items": new_friend_groups.read_internal_contacts(dict(account))}
     except new_friend_groups.GroupNotReady as exc:
         raise HTTPException(502, str(exc)) from exc
+
+
+@router.get("/accounts/{account_id}/members/resolve")
+def resolve_account_member(workspace_id: int, account_id: int, request: Request,
+                           userId: str = Query(..., min_length=1, max_length=256)):
+    db = workspace_db(request, workspace_id)
+    account = db.query_one(
+        "SELECT a.* FROM accounts a JOIN workspace_accounts wa ON wa.account_id = a.id "
+        "WHERE wa.workspace_id = ? AND a.id = ?", (workspace_id, account_id))
+    if not account:
+        raise HTTPException(404, "账号不属于这个分组")
+    try:
+        member = new_friend_groups.resolve_member(dict(account), userId)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    except new_friend_groups.GroupNotReady as exc:
+        raise HTTPException(502, str(exc)) from exc
+    current = db.query_one(
+        "SELECT a.* FROM accounts a JOIN workspace_accounts wa ON wa.account_id = a.id "
+        "WHERE wa.workspace_id = ? AND a.id = ?", (workspace_id, account_id))
+    if not current or any(current[key] != account[key] for key in ("user_id", "node_ip", "client_id", "http_port")):
+        raise HTTPException(409, "账号接入位置或所属分组已变化，请重新解析昵称")
+    return member
 
 
 @router.get("/records")

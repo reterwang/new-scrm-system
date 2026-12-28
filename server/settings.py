@@ -16,9 +16,11 @@ NEW_FRIEND_GROUP_GREETING_MAX_LENGTH = 4000
 # 新分组的初始设置：所有开关默认关闭，由使用者按需打开
 DEFAULT_SETTINGS: dict[str, Any] = {
     "settingAi": False,
-    # AI 采用率日报独立于建议回复开关，按北京时间每天汇总前一天
+    # AI 建议回复开启后可单独启用日报，按北京时间每天汇总前一天
     "settingAiUsageReport": False,
     "aiUsageReportTime": "09:00",
+    # 只有显式勾选的账号参与每日推送；空列表不推送，新加入账号不自动选中
+    "aiUsageReportAccounts": [],
     "aiUsageReportBot": 0,
     "aiUsageReportChat": "",
     "aiUsageReportChatName": "",
@@ -157,6 +159,13 @@ def new_friend_greeting_error(settings: dict[str, Any]) -> str:
     return ""
 
 
+def clean_ai_usage_report_accounts(value: Any) -> list[int]:
+    """只保留显式选择的正整数账号 ID，去重并保留顺序；空值不表示全部账号。"""
+    if not isinstance(value, list):
+        return []
+    return list(dict.fromkeys(account_id for account_id in value if type(account_id) is int and account_id > 0))
+
+
 def clean_settings(value: dict[str, Any] | None) -> dict[str, Any]:
     """把一份设置补齐缺失的键，并去掉不认识的键。"""
     value = value if isinstance(value, dict) else {}
@@ -182,6 +191,7 @@ def clean_settings(value: dict[str, Any] | None) -> dict[str, Any]:
     for key in ("skuAsset", "notifyAsset", "notifyChat", "skuModel", "skuTableAsset", "skuTableUrl", "skuNotifyAsset", "skuNotifyChat",
                 "tableSendFreeUrl", "tableSendServiceUrl", "joinGuideWelcomeKeyword"):
         result[key] = str(result[key] or "")
+    result["aiUsageReportAccounts"] = clean_ai_usage_report_accounts(result["aiUsageReportAccounts"])
     result["aiUsageReportBot"] = int(result["aiUsageReportBot"] or 0)
     for key in ("aiUsageReportTime", "aiUsageReportChat", "aiUsageReportChatName"):
         result[key] = str(result[key] or "").strip()
@@ -251,6 +261,22 @@ def load_settings(db: Database, workspace_id: int | None, with_whitelist: bool =
         from .whitelist import load_group_ids
         settings["_whitelist"] = load_group_ids(db, settings["whitelistId"])
     return settings
+
+
+def prune_ai_usage_report_accounts(db: Database, workspace_id: int) -> None:
+    """账号移组后仅清理日报账号选择；空列表不回填，保留其他设置原文。"""
+    row = db.query_one("SELECT settings FROM workspaces WHERE id = ?", (workspace_id,))
+    if not row or not row["settings"]:
+        return
+    settings = json.loads(row["settings"])
+    selected = settings.get("aiUsageReportAccounts", [])
+    account_ids = {int(item["account_id"]) for item in db.query_all(
+        "SELECT account_id FROM workspace_accounts WHERE workspace_id = ?", (workspace_id,))}
+    kept = [account_id for account_id in clean_ai_usage_report_accounts(selected) if account_id in account_ids]
+    if kept != selected:
+        settings["aiUsageReportAccounts"] = kept
+        db.execute("UPDATE workspaces SET settings = ? WHERE id = ?",
+                   (json.dumps(settings, ensure_ascii=False), workspace_id))
 
 
 def prune_new_friend_members(db: Database, workspace_id: int) -> None:

@@ -207,8 +207,11 @@ def store_callback(event, client_ip):
     # 回调中的 http_port/httpPort 属于企微内部服务，不能覆盖微灵命令接口配置。
     data = event.get("data")
     reported_user_id = str(data.get("account_wxid") or "").strip() if isinstance(data, dict) else ""
+    # 这里只解析字段，不查询微灵或保存消息；稳定身份的真实聊天无需再次同步探测。
+    message = wecom.extract_message(event, client_ip)
     wecom.ensure_node(db, client_ip)
-    account_id = wecom.ensure_account(db, client_ip, client_id, reported_user_id=reported_user_id)
+    account_id = wecom.ensure_account(db, client_ip, client_id, reported_user_id=reported_user_id,
+                                      real_chat=message is not None)
 
     # 完整添加通知既登记独立流程，也作为系统提示展示；两者在同一可重入事务中提交。
     # 不走 store_message 的 BEGIN IMMEDIATE，也不登记普通聊天的自动功能。
@@ -220,7 +223,6 @@ def store_callback(event, client_ip):
         return PlainTextResponse("ok")
     if new_friend_flow.on_system_event(db, event, account_id):
         return PlainTextResponse("ok")
-    message = wecom.extract_message(event, client_ip)
     if message is None:
         # 系统消息：只用于登记账号，不进入聊天记录
         return PlainTextResponse("ok")
@@ -262,7 +264,7 @@ def protect_writes(router):
         route.endpoint = guarded
 
 
-for router in (api.router, account_status_notifications.router, assets_api.router, chat_api.router, new_friend_api.router, whitelist_api.router, quick_input_api.router):
+for router in (api.router, account_status_notifications.router, ai_usage_report.router, assets_api.router, chat_api.router, new_friend_api.router, whitelist_api.router, quick_input_api.router):
     protect_writes(router)
     app.include_router(router)
 # 客户发来的图片和 AI 回复的图片都放在 data/media，通过 /media 访问

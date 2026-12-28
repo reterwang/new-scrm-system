@@ -322,9 +322,11 @@ def check_new_friend_result_target(db, settings: dict[str, Any]) -> None:
 
 
 def check_ai_usage_report_target(db, settings: dict[str, Any]) -> None:
-    """日报独立启用；只检查本地资产及格式，不读取密钥或访问飞书。"""
-    if not settings["settingAiUsageReport"]:
+    """AI 建议回复开启后才启用日报；只检查本地资产及格式。"""
+    if not settings["settingAi"] or not settings["settingAiUsageReport"]:
         return
+    if not settings["aiUsageReportAccounts"]:
+        raise HTTPException(400, "「采用率日报」需要至少勾选一个账号参与每日定时推送")
     if not re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]", settings["aiUsageReportTime"]):
         raise HTTPException(400, "「采用率日报」发送时间需要使用合法的 HH:mm 格式（北京时间）")
     asset = db.query_one("SELECT config FROM assets WHERE id = ? AND kind = 'feishu'", (settings["aiUsageReportBot"],))
@@ -344,13 +346,15 @@ def update_workspace_settings(workspace_id: int, body: WorkspaceSettingsUpdate, 
     if problem := new_friend_greeting_error(settings):
         raise HTTPException(400, problem)
     check_new_friend_result_target(db, settings)
-    check_ai_usage_report_target(db, settings)
     accounts = db.query_all(
         "SELECT a.id, a.user_id, a.username FROM accounts a JOIN workspace_accounts wa ON wa.account_id = a.id "
         "WHERE wa.workspace_id = ? ORDER BY a.id", (workspace_id,))
     account_ids = {str(row["id"]) for row in accounts}
     # 跨分组载入模板、或页面打开期间账号被移组时，不能带回其他分组的成员选择
     settings["newFriendMembers"] = {key: value for key, value in settings["newFriendMembers"].items() if key in account_ids}
+    settings["aiUsageReportAccounts"] = [account_id for account_id in settings["aiUsageReportAccounts"] if str(account_id) in account_ids]
+    # 先限定本组账号再校验；模板保存不按目标分组过滤，应用到分组时才过滤
+    check_ai_usage_report_target(db, settings)
     # (功能开关, 选择的资产, 这类功能需要的资产类型, 功能名称)
     needs = [
         ("settingSku", "skuAsset", "ai", "SKU 补全"),
@@ -380,7 +384,7 @@ def update_workspace_settings(workspace_id: int, body: WorkspaceSettingsUpdate, 
             selected = settings["newFriendMembers"].get(str(account["id"]), [])
             name = account["username"] or f"账号 {account['id']}"
             if not selected or not any(item["userId"] != str(account["user_id"] or "") for item in selected):
-                raise HTTPException(400, f"「新好友」需要为「{name}」选择至少一位该账号之外的企微内部固定成员")
+                raise HTTPException(400, f"「新好友」需要为「{name}」填写并解析至少一位该账号之外的固定成员 ID")
             if len(selected) > 30:
                 raise HTTPException(400, f"「新好友」账号「{name}」的固定成员最多选择30人")
     # 进群指引：打开后要有欢迎语关键词、进群关键词和两张图片
@@ -432,8 +436,11 @@ def update_workspace_settings(workspace_id: int, body: WorkspaceSettingsUpdate, 
         raise HTTPException(400, problem)
     if settings["whitelistId"] and not db.query_one("SELECT 1 FROM whitelist_items WHERE id = ?", (settings["whitelistId"],)):
         raise HTTPException(400, "选用的白名单不存在，请重新选择")
-    db.execute("UPDATE workspaces SET settings = ? WHERE id = ?",
-               (json.dumps(settings, ensure_ascii=False), workspace_id))
+    from .ai_usage_report import sync_schedule
+    with db.transaction():
+        db.execute("UPDATE workspaces SET settings = ? WHERE id = ?",
+                   (json.dumps(settings, ensure_ascii=False), workspace_id))
+        sync_schedule(db, workspace_id)
     return settings
 
 

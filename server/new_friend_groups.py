@@ -1,4 +1,4 @@
-"""新好友专属群：读取企业内部通讯录并用所属账号建群。"""
+"""新好友专属群：按企微 ID 解析固定成员，并用所属账号建群。"""
 from __future__ import annotations
 
 from typing import Any, Callable
@@ -116,6 +116,28 @@ def read_internal_contacts(account: dict) -> list[dict[str, str]]:
     return sorted(members.values(), key=lambda member: (member["name"], member["userId"]))
 
 
+def _member_nickname(account: dict, user_id: str, own_id: str) -> str:
+    node_ip, client_id, http_port, _ = _endpoint(account)
+    try:
+        name = wecom.lookup_user_nickname(node_ip, client_id, user_id, http_port=http_port, self_id=own_id)
+    except wecom.WelingError as exc:
+        raise GroupNotReady("member_unavailable", f"无法解析成员 {user_id} 的昵称：{exc}") from exc
+    if not name:
+        raise GroupNotReady("member_nickname_missing", f"未查到成员 {user_id} 的有效昵称，请核对企微 ID")
+    return name
+
+
+def resolve_member(account: dict, user_id: str) -> dict[str, str]:
+    """按当前账号解析一个企微 ID，仅返回已核对身份的真实昵称。"""
+    member_id = _identifier(user_id)
+    own_id = _verify_account(account)
+    if member_id == own_id:
+        raise ValueError("建群账号会自动加入群，请填写其他成员的企微 ID")
+    name = _member_nickname(account, member_id, own_id)
+    _verify_account(account)
+    return {"userId": member_id, "name": name}
+
+
 def create_group(account: dict, peer_id: str, conversation_id: str, fixed_members: list[dict],
                  before_create: Callable[[dict], None] | None = None) -> dict:
     """使用当前私聊账号新建专属群；请求发出后的异常需要人工核对。"""
@@ -135,13 +157,13 @@ def create_group(account: dict, peer_id: str, conversation_id: str, fixed_member
             if member not in (own_id, peer) and member not in fixed:
                 fixed.append(member)
         if not fixed:
-            raise ValueError("固定成员中没有私聊双方之外的企业成员，请至少再选择一位同事")
-        available = {item["userId"] for item in read_internal_contacts(account)}
-        if any(member not in available for member in fixed):
-            raise ValueError("固定成员不在当前账号的企业通讯录中，请重新选择")
+            raise ValueError("固定成员中没有私聊双方之外的成员，请至少再填写并解析一位同事的 ID")
     except ValueError as exc:
         raise GroupNotReady("group_members_invalid", str(exc)) from exc
 
+    for member in fixed:
+        _member_nickname(account, member, own_id)
+    _verify_account(account)
     node_ip, client_id, http_port, _ = _endpoint(account)
     invited = list(dict.fromkeys([peer, *fixed]))
     if before_create is not None:

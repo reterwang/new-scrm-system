@@ -19,8 +19,10 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   let assets = [];
   let workspaces = [];
   let currentWorkspaceId = null;
-  // 当前页面上的分组设置，点保存才生效
+  // 当前页面上的分组设置，点保存才生效；手动推送只使用已保存的通知目标
   let draft = null;
+  let savedSettings = null;
+  const aiUsageReportPushStates = {};
   let activeSettingsPanel = "whitelist";
   let activeNewFriendTab = "config";
   let workspaceSettingsRequest = 0;
@@ -449,9 +451,8 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       </div>`;
   }
 
-  // 新好友的内部成员来自各企微账号的通讯录，和飞书通知成员分开保存
-  const newFriendDirectories = {};
-  const newFriendMemberQueries = {};
+  // 固定成员填写企微 ID 并解析昵称；输入与预览只保存在对应分组、账号的本地 UI 状态中。
+  const newFriendMemberStates = {};
   let newFriendRecordState = { workspaceId: null, items: [], total: 0, offset: 0, loading: false, error: "" };
   let newFriendRecordRequest = 0;
   const NEW_FRIEND_RECORD_LIMIT = 20;
@@ -477,8 +478,15 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     return "";
   }
 
-  function aiUsageReportError(settings) {
-    if (!settings.settingAiUsageReport) return null;
+  function aiUsageReportError(settings, requireCurrentAccounts = true) {
+    if (!settings.settingAi || !settings.settingAiUsageReport) return null;
+    const selected = Array.isArray(settings.aiUsageReportAccounts) ? settings.aiUsageReportAccounts : [];
+    const hasAccount = requireCurrentAccounts
+      ? currentWorkspaceAccounts().some((account) => selected.includes(Number(account.id)))
+      : selected.some((id) => Number.isInteger(id) && id > 0);
+    if (!hasAccount) {
+      return { message: "「采用率日报」需要至少勾选一个账号参与每日定时推送", selector: "[data-ai-usage-report-account]" };
+    }
     if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(String(settings.aiUsageReportTime || "").trim())) {
       return { message: "「采用率日报」发送时间需要使用合法的 HH:mm 格式（北京时间）", selector: "#aiUsageReportTime" };
     }
@@ -496,6 +504,13 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     const workspace = (window.__workspaces || []).find((item) => String(item.id) === String(currentWorkspaceId));
     const ids = new Set((workspace?.accountIds || []).map(String));
     return (window.__accounts || []).filter((account) => ids.has(String(account.id)));
+  }
+
+  function pruneDraftAiUsageReportAccounts() {
+    if (!draft) return;
+    const ids = new Set(currentWorkspaceAccounts().map((account) => Number(account.id)));
+    const selected = Array.isArray(draft.aiUsageReportAccounts) ? draft.aiUsageReportAccounts : [];
+    draft.aiUsageReportAccounts = [...new Set(selected.filter((id) => Number.isInteger(id) && id > 0 && ids.has(id)))];
   }
 
   function pruneDraftNewFriendMembers() {
@@ -527,21 +542,37 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     return changed;
   }
 
-  function newFriendAccountFields(account) {
-    const key = `${currentWorkspaceId}:${account.id}`;
-    const directory = newFriendDirectories[key];
+  function newFriendMemberState(accountId) {
+    const key = `${currentWorkspaceId}:${accountId}`;
+    return newFriendMemberStates[key] ||= { input: "", member: null, resolvedInput: "", request: 0, loading: false, error: "" };
+  }
+
+  function newFriendMemberInputError(account, userId) {
+    if (!userId) return "请填写成员的企微ID，解析成功后才能确认添加。";
+    if (userId === String(account.userId || "").trim()) return "当前账号本人已在群内，无需添加为固定成员。";
     const selected = draft.newFriendMembers?.[account.id] || [];
-    const query = (newFriendMemberQueries[key] || "").trim().toLowerCase();
-    const shown = (directory?.items || []).filter((member) => !query || `${member.name} ${member.department || ""} ${member.userId}`.toLowerCase().includes(query));
+    if (selected.some((member) => String(member.userId) === userId)) return "该企微ID已添加为固定成员，请勿重复添加。";
+    if (selected.length >= 30) return "每个账号最多添加30位固定成员，请先移除已有成员。";
+    return "";
+  }
+
+  function newFriendAccountFields(account) {
+    const state = newFriendMemberState(account.id);
+    const selected = draft.newFriendMembers?.[account.id] || [];
+    const member = state.member && state.resolvedInput === state.input && state.member.userId === state.input.trim() ? state.member : null;
+    const error = state.error || (member ? newFriendMemberInputError(account, member.userId) : "");
+    const hint = error || (state.loading ? "正在解析该企微ID的真实昵称…" : member ? "请核对昵称和ID后确认添加。" : state.input.trim() ? "请先解析当前企微ID的真实昵称，核对后再确认添加。" : "请填写成员的企微ID，解析成功后才能确认添加。");
     return `<div class="new-friend-account" data-new-friend-account="${account.id}">
-      <div class="column-row"><strong>${escapeHtml(accountName(account))}</strong>
-        <button class="btn btn-sm" type="button" data-new-friend-load-members="${account.id}" ${directory?.loading ? "disabled" : ""}>${directory?.loading ? "正在读取…" : directory ? "重新读取通讯录" : "读取通讯录"}</button></div>
-      <div class="new-friend-selected">${selected.length ? selected.map((member, index) => `<span class="mention-chip">${escapeHtml(member.name || member.userId)}<button type="button" data-new-friend-remove-member="${account.id}" data-member-index="${index}" aria-label="移除${escapeHtml(member.name || member.userId)}">${icon("close")}</button></span>`).join("") : '<span class="field-hint">尚未选择固定成员。</span>'}</div>
-      ${directory?.error ? `<p class="field-empty" role="status">读取失败：${escapeHtml(directory.error)}。已保存的选择保留，可以重新读取。</p>` : ""}
-      ${directory?.items ? directory.items.length ? `<input class="input" data-new-friend-member-search="${account.id}" value="${escapeHtml(newFriendMemberQueries[key] || "")}" placeholder="搜索姓名、部门或成员 ID" aria-label="搜索${escapeHtml(accountName(account))}的内部成员">
-        <div class="member-picker new-friend-member-picker">${shown.map((member) => `<label class="member-option"><input type="checkbox" data-new-friend-pick-member="${account.id}" value="${escapeHtml(member.userId)}" ${selected.some((item) => item.userId === member.userId) ? "checked" : ""}>
-          <span>${escapeHtml(member.name || member.userId)}${member.department ? ` · ${escapeHtml(member.department)}` : ""}</span></label>`).join("") || '<span class="field-hint">没有匹配的内部成员。</span>'}</div>` : '<p class="field-empty" role="status">通讯录读取成功，但没有可选择的内部成员。请核对该账号的企业通讯录后重新读取。</p>' : directory?.loading ? '<p class="field-hint" role="status">正在读取该账号的企业内部通讯录…</p>' : '<p class="field-hint">点击读取该账号的企业内部通讯录，再勾选建群时邀请的成员。</p>'}
-      ${directory?.items && selected.some((member) => !directory.items.some((item) => item.userId === member.userId)) ? '<p class="field-empty">已选成员中有人未出现在本次通讯录，请核对后移除或重选。</p>' : ""}
+      <div class="column-row"><strong>${escapeHtml(accountName(account))}</strong><span class="field-hint">已添加 ${selected.length}/30 人</span></div>
+      <div class="new-friend-selected">${selected.length ? selected.map((item, index) => `<span class="mention-chip"><span>${escapeHtml(item.name || "未保存昵称")}<span class="new-friend-member-id">${escapeHtml(item.userId)}</span></span><button type="button" data-new-friend-remove-member="${account.id}" data-member-index="${index}" aria-label="移除${escapeHtml(item.name || item.userId)}">${icon("close")}</button></span>`).join("") : '<span class="field-hint">尚未添加固定成员。</span>'}</div>
+      <div class="column-row">
+        <input class="input" data-new-friend-member-id="${account.id}" value="${escapeHtml(state.input)}" placeholder="填写成员的企微ID" aria-label="${escapeHtml(accountName(account))}的固定成员企微ID" autocomplete="off" spellcheck="false">
+        <button class="btn btn-sm" type="button" data-new-friend-resolve-member="${account.id}" ${state.loading ? "disabled" : ""}>${state.loading ? "正在解析…" : "解析昵称"}</button>
+      </div>
+      <div class="new-friend-member-preview"><div role="status" aria-live="polite">
+        ${member ? `<strong>${escapeHtml(member.name)}</strong><span class="new-friend-member-id">${escapeHtml(member.userId)}</span>` : ""}
+        <p class="${error ? "field-empty" : "field-hint"}">${escapeHtml(hint)}</p>
+      </div><button class="btn btn-sm" type="button" data-new-friend-confirm-member="${account.id}" ${member && !state.loading && !error ? "" : "disabled"}>确认添加</button></div>
     </div>`;
   }
 
@@ -551,19 +582,62 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     if (account && box) replaceSettingsBlock(box, newFriendAccountFields(account));
   }
 
-  async function loadNewFriendMembers(accountId) {
+  async function resolveNewFriendMember(accountId) {
+    const account = currentWorkspaceAccounts().find((item) => String(item.id) === String(accountId));
+    if (!draft || !account) return;
     const workspaceId = currentWorkspaceId;
     const key = `${workspaceId}:${accountId}`;
-    if (newFriendDirectories[key]?.loading) return;
-    newFriendDirectories[key] = { ...newFriendDirectories[key], loading: true, error: "" };
+    const state = newFriendMemberState(accountId);
+    if (state.loading) return;
+    const input = state.input;
+    const userId = input.trim();
+    const request = ++state.request;
+    state.member = null;
+    state.resolvedInput = "";
+    state.error = newFriendMemberInputError(account, userId);
+    if (state.error) { refreshNewFriendAccount(accountId); return; }
+    state.loading = true;
     refreshNewFriendAccount(accountId);
+    const isCurrentRequest = () => newFriendMemberStates[key] === state && state.request === request && state.input === input;
+    const activeAccount = () => currentWorkspaceId === workspaceId && draft && currentWorkspaceAccounts().find((item) => String(item.id) === String(accountId));
     try {
-      const data = await api(`/api/workspaces/${workspaceId}/new-friend/accounts/${accountId}/members`);
-      newFriendDirectories[key] = { items: data.items || [], loading: false, error: "" };
+      const data = await api(`/api/workspaces/${workspaceId}/new-friend/accounts/${accountId}/members/resolve?userId=${encodeURIComponent(userId)}`);
+      if (!isCurrentRequest()) return;
+      const currentAccount = activeAccount();
+      if (!currentAccount) return;
+      if (data.userId !== userId || typeof data.name !== "string" || !data.name.trim()) throw new Error("未能取得该企微ID的真实昵称，请核对ID后重试。");
+      state.error = newFriendMemberInputError(currentAccount, userId);
+      if (!state.error) {
+        state.member = { userId: data.userId, name: data.name };
+        state.resolvedInput = input;
+      }
     } catch (error) {
-      newFriendDirectories[key] = { loading: false, error: error.message || "无法读取企业通讯录" };
+      if (isCurrentRequest() && activeAccount()) state.error = error.message || "昵称解析失败，请核对企微ID后重试。";
+    } finally {
+      if (isCurrentRequest()) {
+        state.loading = false;
+        if (activeAccount()) refreshNewFriendAccount(accountId);
+      }
     }
-    if (currentWorkspaceId === workspaceId) refreshNewFriendAccount(accountId);
+  }
+
+  function confirmNewFriendMember(accountId) {
+    const account = currentWorkspaceAccounts().find((item) => String(item.id) === String(accountId));
+    if (!draft || !account) return;
+    const state = newFriendMemberState(accountId);
+    const member = state.member;
+    state.error = state.loading || !member || state.resolvedInput !== state.input || member.userId !== state.input.trim()
+      ? "请先解析当前企微ID的真实昵称，核对后再确认添加。"
+      : newFriendMemberInputError(account, member.userId);
+    if (state.error) { refreshNewFriendAccount(accountId); return; }
+    draft.newFriendMembers = { ...draft.newFriendMembers, [accountId]: [...(draft.newFriendMembers?.[accountId] || []), { userId: member.userId, name: member.name }] };
+    state.input = "";
+    state.member = null;
+    state.resolvedInput = "";
+    state.request += 1;
+    state.error = "";
+    refreshNewFriendAccount(accountId);
+    markDirty();
   }
 
   function newFriendResultFields(settings) {
@@ -611,12 +685,14 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     const bots = assets.filter((asset) => asset.kind === "feishu");
     const validBot = bots.some((asset) => Number(asset.id) === botId && String(asset.config?.appId || "").trim());
     const groups = validBot ? feishuGroups[botId] : null;
+    const accounts = currentWorkspaceAccounts();
+    const selected = settings.aiUsageReportAccounts || [];
     return `<section class="group-settings-subsection" data-ai-usage-report-fields aria-labelledby="heading_settingAiUsageReport">
-      ${toggleHtml("settingAiUsageReport", "采用率日报", "每天汇总前一天工作台已完成的人工回复。发送前已有可用 AI 建议时统计采用情况；本次 AI 处理已登记但建议尚未生成时记为「未生成」。没有实际回复的建议不计入；一次文字和图片合计一次。关闭 AI 建议回复后仍可继续统计昨天。", on)}
-      ${on ? `<div class="feature-body">
+      ${toggleHtml("settingAiUsageReport", "采用率日报", "每天汇总前一天工作台已完成的人工回复。发送前已有可用 AI 建议时统计采用情况；本次 AI 处理已登记但建议尚未生成时记为「未生成」。没有实际回复的建议不计入；一次文字和图片合计一次。关闭 AI 建议回复后停止推送。", on)}
+      <div class="feature-body">
         <div class="field-row"><label for="aiUsageReportTime">发送时间</label><div>
           <input class="input" id="aiUsageReportTime" type="time" step="60" value="${escapeHtml(settings.aiUsageReportTime ?? "09:00")}" style="max-width:180px">
-          <p class="field-hint">北京时间，每天在此时间发送前一天的采用率日报。</p></div></div>
+          <p class="field-hint">北京时间，每天在此时间为每个勾选账号单独发送一张前一天的采用率日报卡片。首次启用或修改配置从下一个时间点生效，不立即补发；「立即推送」只发送最近24小时统计。</p></div></div>
         <div class="field-row"><label>发送机器人</label><div>
           ${bots.length ? `<select class="input" data-ai-usage-report-bot aria-label="采用率日报发送机器人">
             <option value="">请选择机器人</option>
@@ -633,8 +709,91 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
           <p class="field-hint">从所选机器人所在的飞书群中选择；群不在列表里时，先把机器人拉进群。</p>
           ${groups && !groups.length ? '<p class="field-hint">这个机器人暂无可选飞书群，请先把机器人拉进群后刷新页面。</p>' : ""}
         </div></div>
-      </div>` : '<p class="group-settings-disabled">日报未启用。开启后可配置，点击「保存设置」才会生效。</p>'}
+      </div>
+      ${on ? "" : '<p class="group-settings-disabled">定时日报未启用；保存机器人和通知群后，仍可按账号立即推送。</p>'}
+      <div class="feature-body"><div class="field-row"><label>推送账号</label><div>
+        <p class="field-hint">勾选的账号参与每日定时推送，每个账号单独一张卡片；不勾选则不自动推送，新加入的账号需另行勾选并保存。</p>
+        ${accounts.length ? accounts.map((account) => {
+          const pending = aiUsageReportPushStates[`${currentWorkspaceId}:${account.id}`]?.pending;
+          return `<div class="column-row">
+            <label class="check-row"><input type="checkbox" data-ai-usage-report-account="${account.id}" ${selected.includes(Number(account.id)) ? "checked" : ""}><span>${escapeHtml(accountName(account))}（ID：${escapeHtml(account.id)}）</span></label>
+            <button class="btn btn-sm" type="button" data-ai-usage-report-push="${account.id}" title="推送该账号从昨天此刻至当前的统计（北京时间）" ${pending ? "disabled" : ""}>${pending ? "推送中…" : "立即推送"}</button>
+          </div>`;
+        }).join("") : '<p class="field-empty">这个分组还没有企微账号，请先在分组管理中分配账号。</p>'}
+        <p class="field-hint">所有账号都可立即推送昨天此刻至当前的滚动 24 小时统计，不受日报开关和勾选影响。使用日报已保存的机器人和通知群；修改通知目标后请先保存设置。</p>
+      </div></div></div>
     </section>`;
+  }
+
+  function aiUsageReportRequestId() {
+    if (window.crypto.randomUUID) return window.crypto.randomUUID();
+    // 内网 HTTP 页面也能生成标准 UUID v4，兼容接口的 UUID 类型。
+    const bytes = window.crypto.getRandomValues(new Uint8Array(16));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  }
+
+  async function pushAiUsageReport(accountId, button) {
+    const workspaceId = currentWorkspaceId;
+    if (!draft || !workspaceId) return;
+    if (!draft.settingAi || !savedSettings?.settingAi) {
+      toast("请先开启 AI 建议回复并保存设置，再推送统计"); return;
+    }
+    if (!currentWorkspaceAccounts().some((account) => Number(account.id) === accountId)) {
+      toast("该账号已不属于当前分组，请刷新账号列表后重试"); return;
+    }
+    const key = `${workspaceId}:${accountId}`;
+    const state = aiUsageReportPushStates[key] ||= { requestId: "", target: "", pending: false };
+    if (state.pending) return;
+    if (settingsSaving) { toast("设置正在保存，请保存完成后再立即推送"); return; }
+    const botId = Number(savedSettings?.aiUsageReportBot) || 0;
+    const chatId = String(savedSettings?.aiUsageReportChat || "").trim();
+    const bot = assets.find((asset) => asset.kind === "feishu" && Number(asset.id) === botId);
+    if (!bot || !String(bot.config?.appId || "").trim() || !bot.secret || !/^oc_\S+$/.test(chatId)) {
+      toast("请先配置并保存有效的日报机器人和通知群，再立即推送"); return;
+    }
+    if (Number(draft.aiUsageReportBot) !== botId || String(draft.aiUsageReportChat || "").trim() !== chatId) {
+      toast("日报机器人或通知群有未保存的更改，请先保存设置后再立即推送"); return;
+    }
+    // 未确认的请求保留原标识和目标；换群后先由后台取消旧请求，不自动另发一张。
+    const target = JSON.stringify([botId, chatId]);
+    if (!state.requestId) {
+      state.requestId = aiUsageReportRequestId();
+      state.target = target;
+    }
+    const targetChanged = state.target !== target;
+    state.pending = true;
+    const originalText = button.textContent;
+    button.disabled = true;
+    button.textContent = "推送中…";
+    try {
+      const result = await api(`/api/workspaces/${workspaceId}/ai-usage-report/push`, {
+        method: "POST", body: JSON.stringify({ accountId, requestId: state.requestId }),
+      });
+      if (result.ok && ["sent", "cancelled"].includes(result.status)) {
+        state.requestId = "";
+        state.target = "";
+      }
+      const statusNames = { sent: "统计已推送", pending: "统计等待推送", sending: "统计正在推送", failed: "统计推送失败", needs_review: "统计推送待人工核对", cancelled: "统计推送已取消" };
+      const detail = result.status === "cancelled" && targetChanged
+        ? "旧目标的推送已取消；再次点击将使用新目标推送最近24小时统计。" : result.detail;
+      toast(`${statusNames[result.status] || "统计推送结果"}${detail ? `：${detail}` : ""}`);
+    } catch (error) {
+      toast(error.message || "推送请求失败，请重试；重试会复用本次请求标识");
+    } finally {
+      state.pending = false;
+      button.disabled = false;
+      button.textContent = originalText;
+      if (currentWorkspaceId === workspaceId) {
+        const currentButton = document.querySelector(`#groupSettings [data-ai-usage-report-push="${accountId}"]`);
+        if (currentButton && currentButton !== button) {
+          currentButton.disabled = false;
+          currentButton.textContent = "立即推送";
+        }
+      }
+    }
   }
 
   function refreshAiUsageReportFields(botId = null) {
@@ -664,7 +823,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
         <h3 id="newFriendGroupTitle">建群设置</h3>
         <div class="field-row new-friend-members"><label>建群固定成员</label><div>
           ${accounts.length ? accounts.map(newFriendAccountFields).join("") : '<p class="field-empty">这个分组还没有企微账号，请先在分组管理中分配账号。</p>'}
-          <p class="field-hint">为本组每个账号分别选择至少一位其他内部成员，最多30人。移出分组后清除该账号的选择。</p></div></div>
+          <p class="field-hint">填写成员的企微ID，解析昵称并核对后添加。保存设置后生效</p></div></div>
         <div class="field-row"><label for="newFriendGroupGreeting">入群招呼语</label><div>
           <textarea class="textarea" id="newFriendGroupGreeting" rows="4" aria-describedby="newFriendGroupGreetingHint">${escapeHtml(settings.newFriendGroupGreeting)}</textarea>
           <p class="field-hint" id="newFriendGroupGreetingHint">建群成功后发到新群。开启时必填，最多${NEW_FRIEND_GROUP_GREETING_MAX_LENGTH}字。</p></div></div>
@@ -824,7 +983,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
         <button type="button" id="newFriendTab-records" role="tab" data-new-friend-tab="records" aria-controls="newFriendPanel-records">运行记录</button></div>
       <div id="newFriendPanel-config" role="tabpanel" aria-labelledby="newFriendTab-config" data-new-friend-tab-panel="config">${body}</div>
       <div id="newFriendPanel-records" role="tabpanel" aria-labelledby="newFriendTab-records" data-new-friend-tab-panel="records">${newFriendRecordsFields()}</div>` : body;
-    return `<div>${toggleHtml(feature.key, feature.title, feature.desc, on, featureWarning(feature))}${content}${panel === "ai" ? aiUsageReportFields(draft) : ""}</div>`;
+    return `<div>${toggleHtml(feature.key, feature.title, feature.desc, on, featureWarning(feature))}${content}${panel === "ai" && on ? aiUsageReportFields(draft) : ""}</div>`;
   }
 
   function loadSettingsLists() {
@@ -836,7 +995,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       }
     }
     if (draft.settingNewFriend && draft.newFriendResultBot) loadFeishuGroups(draft.newFriendResultBot);
-    if (draft.settingAiUsageReport && assets.some((asset) => asset.kind === "feishu" && Number(asset.id) === Number(draft.aiUsageReportBot) && String(asset.config?.appId || "").trim())) {
+    if (draft.settingAi && assets.some((asset) => asset.kind === "feishu" && Number(asset.id) === Number(draft.aiUsageReportBot) && String(asset.config?.appId || "").trim())) {
       loadFeishuGroups(draft.aiUsageReportBot);
     }
   }
@@ -959,7 +1118,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   };
 
   async function loadWorkspaceSettings(workspaceId) {
-    if (!workspaceId) { draft = null; currentWorkspaceId = null; renderGroupSettings(); return; }
+    if (!workspaceId) { draft = null; savedSettings = null; currentWorkspaceId = null; renderGroupSettings(); return; }
     const requestId = ++workspaceSettingsRequest;
     // 同时读取设置和白名单，迟到的其他分组响应不能覆盖当前草稿。
     const [settings, lists] = await Promise.all([
@@ -968,8 +1127,10 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     ]);
     if (currentWorkspaceId !== workspaceId || requestId !== workspaceSettingsRequest) return;
     whitelistOptions = lists;
+    savedSettings = JSON.parse(JSON.stringify(settings));
     draft = settings;
     pruneDraftNewFriendMembers();
+    pruneDraftAiUsageReportAccounts();
     const suggested = draft.settingNewFriend && suggestNewFriendAssets();
     renderGroupSettings(true);
     $("settingsSaved").textContent = "";
@@ -984,14 +1145,18 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     const tab = event.target.closest("[data-new-friend-tab]");
     if (tab) { setNewFriendTab(tab.dataset.newFriendTab); return; }
     if (!draft) return;
+    const pushReport = event.target.closest("[data-ai-usage-report-push]");
+    if (pushReport) { pushAiUsageReport(Number(pushReport.dataset.aiUsageReportPush), pushReport); return; }
     const toggle = event.target.closest("[data-toggle]");
     if (toggle) {
       draft[toggle.dataset.toggle] = !draft[toggle.dataset.toggle];
       if (toggle.dataset.toggle === "settingNewFriend" && draft.settingNewFriend) suggestNewFriendAssets();
       renderGroupSettings(true); markDirty(); return;
     }
-    const readMembers = event.target.closest("[data-new-friend-load-members]");
-    if (readMembers) { loadNewFriendMembers(readMembers.dataset.newFriendLoadMembers); return; }
+    const resolveMember = event.target.closest("[data-new-friend-resolve-member]");
+    if (resolveMember) { resolveNewFriendMember(resolveMember.dataset.newFriendResolveMember); return; }
+    const confirmMember = event.target.closest("[data-new-friend-confirm-member]");
+    if (confirmMember) { confirmNewFriendMember(confirmMember.dataset.newFriendConfirmMember); return; }
     const removeNewFriendMember = event.target.closest("[data-new-friend-remove-member]");
     if (removeNewFriendMember) {
       const accountId = removeNewFriendMember.dataset.newFriendRemoveMember;
@@ -1063,14 +1228,17 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     if (event.target.id === "notifyAtOwner") { draft.notifyAtOwner = event.target.checked; renderGroupSettings(); markDirty(); }
   });
   $("groupSettings").addEventListener("input", (event) => {
-    if (event.target.hasAttribute("data-new-friend-member-search")) {
-      const accountId = event.target.dataset.newFriendMemberSearch;
-      const start = event.target.selectionStart;
-      const end = event.target.selectionEnd;
-      newFriendMemberQueries[`${currentWorkspaceId}:${accountId}`] = event.target.value;
+    if (event.target.hasAttribute("data-new-friend-member-id")) {
+      const accountId = event.target.dataset.newFriendMemberId;
+      const state = newFriendMemberState(accountId);
+      state.input = event.target.value;
+      state.member = null;
+      state.resolvedInput = "";
+      state.request += 1;
+      state.loading = false;
+      state.error = "";
       refreshNewFriendAccount(accountId);
-      const search = document.querySelector(`[data-new-friend-member-search="${Number(accountId)}"]`);
-      search.focus(); search.setSelectionRange(start, end); return;
+      return;
     }
     if (event.target.id === "aiUsageReportTime") { draft.aiUsageReportTime = event.target.value; markDirty(); }
     if (event.target.id === "newFriendGroupGreeting") { draft.newFriendGroupGreeting = event.target.value; markDirty(); }
@@ -1091,6 +1259,13 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     }
   });
   $("groupSettings").addEventListener("change", (event) => {
+    if (event.target.hasAttribute("data-ai-usage-report-account")) {
+      const accountId = Number(event.target.dataset.aiUsageReportAccount);
+      const selected = (draft.aiUsageReportAccounts || []).filter((id) => id !== accountId);
+      draft.aiUsageReportAccounts = event.target.checked ? [...selected, accountId] : selected;
+      pruneDraftAiUsageReportAccounts();
+      markDirty(); return;
+    }
     if (event.target.hasAttribute("data-ai-usage-report-bot")) {
       draft.aiUsageReportBot = Number(event.target.value) || 0;
       draft.aiUsageReportChat = "";
@@ -1114,20 +1289,6 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     if (event.target.hasAttribute("data-new-friend-result-chat")) {
       draft.newFriendResultChat = event.target.value;
       markDirty(); return;
-    }
-    const newFriendMember = event.target.closest("[data-new-friend-pick-member]");
-    if (newFriendMember) {
-      const accountId = newFriendMember.dataset.newFriendPickMember;
-      const selected = draft.newFriendMembers[accountId] || [];
-      if (newFriendMember.checked) {
-        const member = newFriendDirectories[`${currentWorkspaceId}:${accountId}`]?.items.find((item) => item.userId === newFriendMember.value);
-        if (selected.length >= 30) { newFriendMember.checked = false; toast("每个账号最多选择30位固定成员"); return; }
-        if (member && !selected.some((item) => item.userId === member.userId)) selected.push({ userId: member.userId, name: member.name });
-        draft.newFriendMembers[accountId] = selected;
-      } else {
-        draft.newFriendMembers[accountId] = selected.filter((item) => item.userId !== newFriendMember.value);
-      }
-      refreshNewFriendAccount(accountId); markDirty(); return;
     }
     if (event.target.id === "workspaceWhitelist") {
       draft.whitelistId = Number(event.target.value);
@@ -1243,11 +1404,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       if (!accounts.length) { showSettingsError("new-friend", "「新好友」需要先为这个分组分配企微账号"); return; }
       for (const account of accounts) {
         const members = draft.newFriendMembers?.[account.id] || [];
-        if (!members.some((item) => item.userId !== String(account.userId || ""))) { showSettingsError("new-friend", `「新好友」需要为「${accountName(account)}」选择至少一位该账号之外的内部固定成员`, `[data-new-friend-account="${account.id}"]`); return; }
-        const directory = newFriendDirectories[`${currentWorkspaceId}:${account.id}`];
-        if (directory?.items && members.some((member) => !directory.items.some((item) => item.userId === member.userId))) {
-          showSettingsError("new-friend", `「${accountName(account)}」有固定成员未出现在本次通讯录，请核对后重选`, `[data-new-friend-account="${account.id}"]`); return;
-        }
+        if (!members.some((item) => item.userId !== String(account.userId || ""))) { showSettingsError("new-friend", `「新好友」需要为「${accountName(account)}」添加至少一位该账号之外的内部固定成员`, `[data-new-friend-member-id="${account.id}"]`); return; }
       }
     }
     if (draft.settingJoinGuide) {
@@ -1279,10 +1436,12 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     run(async () => {
       const settings = await api(`/api/workspaces/${workspaceId}/settings`, { method: "PUT", body });
       if (currentWorkspaceId !== workspaceId) return;
+      savedSettings = JSON.parse(JSON.stringify(settings));
       const changedDuringSave = draftRevision !== revision;
       if (!changedDuringSave) {
         draft = settings;
         pruneDraftNewFriendMembers();
+        pruneDraftAiUsageReportAccounts();
       }
       renderGroupSettings(true);
       if (!changedDuringSave) {
@@ -1304,7 +1463,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     event.preventDefault();
     const name = $("templateName").value.trim();
     if (!name) return;
-    const reportError = aiUsageReportError(draft);
+    const reportError = aiUsageReportError(draft, false);
     if (reportError) { toast(reportError.message); return; }
     const greetingError = newFriendGreetingError(draft);
     if (greetingError) { toast(greetingError); return; }
@@ -1335,8 +1494,9 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
     const item = templates.find((x) => x.id === Number(chosen?.value));
     if (!item) return;
     draft = JSON.parse(JSON.stringify(item.settings));
-    // 模板可以载入其他分组，固定成员只保留当前分组的账号
+    // 模板可以载入其他分组，固定成员和日报勾选只保留目标分组的账号
     pruneDraftNewFriendMembers();
+    pruneDraftAiUsageReportAccounts();
     // 模板里引用的资产可能已经被删除，载入时把找不到的清空
     for (const feature of FEATURES) {
       if (feature.assetKey && !assets.some((asset) => String(asset.id) === String(draft[feature.assetKey]) && asset.kind === feature.kind)) {
@@ -1716,7 +1876,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   function openGroupSettings(workspaceId) {
     document.body.classList.add("group-settings-open");
     workspaceId = Number(workspaceId) || null;
-    if (!workspaceId) { draft = null; currentWorkspaceId = null; workspaceSettingsRequest += 1; renderGroupSettings(); return; }
+    if (!workspaceId) { draft = null; savedSettings = null; currentWorkspaceId = null; workspaceSettingsRequest += 1; renderGroupSettings(); return; }
     // 返回同一分组保留未保存的草稿；切换分组先禁用保存，不能保存上一组的数据。
     if (workspaceId === currentWorkspaceId && draft) { loadAssets().catch(() => {}); return; }
     if (workspaceId !== currentWorkspaceId) {
@@ -1728,6 +1888,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
       settingsSaving = false;
       settingsError = null;
       draft = null;
+      savedSettings = null;
       $("settingsSaved").textContent = "";
       $("settingsSaved").dataset.tone = "";
       $("loadTemplateDialog").close();
@@ -1754,6 +1915,7 @@ const icon = (name) => `<svg aria-hidden="true"><use href="${ICONS_URL}#i-${name
   document.addEventListener("workspaces:loaded", () => {
     // 分组列表有变化时，刷新账号列表并清除被移走账号的草稿选择
     pruneDraftNewFriendMembers();
+    pruneDraftAiUsageReportAccounts();
     if ($("page-group-settings").hidden === false) renderGroupSettings();
   });
   // 进入某个页面时加载它需要的数据

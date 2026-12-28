@@ -88,6 +88,7 @@ class Database:
         # 第一步把旧库升级成「会话和消息按账号区分」的结构。全新的库（还没有任何表）和
         # 已经升级过的库不做任何事。必须排在 schema 前面：schema 里的索引用到了新加的列
         migrate_account_scope(self)
+        migrate_ai_usage_report_accounts(self)
         # 第二步按 schema 建表：全新的库在这里建出全部的表，已有的库不会因为建表语句变化而改动
         with self.connection() as connection:
             connection.executescript(schema_path.read_text(encoding="utf-8"))
@@ -104,6 +105,14 @@ class Database:
                             "AND event_type IN (11041,11042,11043,11044,11045))")
             # 白名单从「每个分组一份」改成了所有分组共用的名单，旧的按分组存储的表不再使用
             connection.execute("DROP TABLE IF EXISTS whitelists")
+        # 修订触发器引用消息版本和建议字段，必须等旧库的新增列补齐并提交后安装。
+        from .conversation_cache import install_revision_triggers
+        with self.connection() as connection:
+            install_revision_triggers(connection)
+            # mentions 是后加的列，相关索引须在旧库补齐列之后创建。
+            connection.execute(
+                "CREATE INDEX IF NOT EXISTS idx_messages_conversation_mentions ON messages (conversation_id) "
+                "WHERE mentions IS NOT NULL AND mentions NOT IN ('', '[]')")
 
 
     def query_all(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
@@ -249,6 +258,34 @@ def migrate_account_scope(db: Database) -> None:
                 connection.execute("PRAGMA foreign_keys = ON")
     finally:
         connection.close()
+
+
+def migrate_ai_usage_report_accounts(db: Database) -> None:
+    """日报从按分组改为按账号，保留旧记录并撤销旧版尚未发送的合计日报。"""
+    with db.transaction() as connection:
+        columns = connection.execute("PRAGMA table_info(ai_usage_report_outbox)").fetchall()
+        if not columns or any(row["name"] == "account_id" for row in columns):
+            return
+        sequence = connection.execute(
+            "SELECT seq FROM sqlite_sequence WHERE name='ai_usage_report_outbox'").fetchone()
+        definitions = ", ".join(column_definition(row) for row in columns)
+        connection.execute(
+            "CREATE TABLE ai_usage_report_outbox_new (" + definitions + ", "
+            "account_id INTEGER NOT NULL DEFAULT 0, account_name TEXT NOT NULL DEFAULT '', "
+            "report_kind TEXT NOT NULL DEFAULT 'daily', range_start REAL NOT NULL DEFAULT 0, "
+            "range_end REAL NOT NULL DEFAULT 0, UNIQUE(request_id))")
+        names = ", ".join(quote_identifier(row["name"]) for row in columns)
+        connection.execute(
+            f"INSERT INTO ai_usage_report_outbox_new ({names},report_kind) "
+            f"SELECT {names},'legacy' FROM ai_usage_report_outbox")
+        connection.execute(
+            "UPDATE ai_usage_report_outbox_new SET status='cancelled',error='已改为按账号推送，取消旧分组合计日报' "
+            "WHERE status IN ('pending','sending')")
+        connection.execute("DROP TABLE ai_usage_report_outbox")
+        connection.execute("ALTER TABLE ai_usage_report_outbox_new RENAME TO ai_usage_report_outbox")
+        if sequence:
+            connection.execute("UPDATE sqlite_sequence SET seq=MAX(seq,?) WHERE name='ai_usage_report_outbox'",
+                               (sequence["seq"],))
 
 
 def column_definition(row) -> str:

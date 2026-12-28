@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 from urllib.parse import quote
 
 from fastapi import APIRouter, HTTPException, Request
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from openpyxl import Workbook
 from openpyxl.cell import WriteOnlyCell
 from openpyxl.styles import Alignment
@@ -20,6 +20,7 @@ from .conversation_identity import (
     canonical_conversation_type, private_sender_name, resolve_private_peer_id,
     valid_peer_name,
 )
+from .conversation_cache import CachedJSON, MessageFacts, cache_for, encode_json
 from .db import now_ts
 from .settings import load_settings
 
@@ -28,6 +29,14 @@ router = APIRouter(prefix="/api")
 
 def get_db(request: Request):
     return request.app.state.db
+
+
+def conditional_json(payload: CachedJSON, request: Request) -> Response:
+    headers = {"ETag": payload.etag, "Cache-Control": "private, no-cache"}
+    tags = request.headers.get("if-none-match", "")
+    if any(tag.strip().removeprefix("W/") in (payload.etag, "*") for tag in tags.split(",")):
+        return Response(status_code=304, headers=headers)
+    return Response(payload.body, media_type="application/json", headers=headers)
 
 
 def safe_json_list(value) -> list:
@@ -281,8 +290,8 @@ def ai_usage_text(text: str, images: list, base_url: str) -> str:
     return "\n".join(parts)
 
 
-def ai_usage_context(snapshot: str, base_url: str) -> str:
-    """只呈现生成时冻结的 recent_messages，不读取现在的聊天历史。"""
+def ai_usage_context(snapshot: str, base_url: str, question: str = "") -> str:
+    """呈现生成时冻结的上下文，并在末尾附上触发建议的客户问题。"""
     parts = []
     for message in safe_json_list(snapshot):
         role = "我方" if message.get("direction") == "out" else "客户"
@@ -293,6 +302,8 @@ def ai_usage_context(snapshot: str, base_url: str) -> str:
             text = "" if image_file else "[图片]"
         content = ai_usage_text(text, [image_file] if image_file else [], base_url)
         parts.append(f"{role} {format_time(timestamp)}\n{content}")
+    if question:
+        parts.append("本次客户问题（触发 AI 建议）\n" + ai_usage_text(question, [], base_url))
     return "\n\n".join(parts)
 
 
@@ -308,7 +319,7 @@ def export_ai_reply_usage(account_id: int, workspaceSlug: str, request: Request)
     records = db.query_all(
         "SELECT created_at, nickname, customer_id, question, context, original_text, original_images, "
         "actual_text, actual_images, status FROM ai_reply_records "
-        "WHERE account_id = ? ORDER BY created_at, row_id",
+        "WHERE account_id = ? ORDER BY created_at DESC, row_id DESC",
         (str(account_id),)) if ai_reply_records_available(db) else []
     base_url = ""
     if records:
@@ -331,7 +342,7 @@ def export_ai_reply_usage(account_id: int, workspaceSlug: str, request: Request)
         values = [
             record["nickname"], record["customer_id"],
             ai_usage_text(record["question"], [], base_url),
-            ai_usage_context(record["context"], base_url),
+            ai_usage_context(record["context"], base_url, record["question"]),
             ai_usage_text(record["original_text"], safe_json_list(record["original_images"]), base_url),
             ai_usage_text(record["actual_text"], safe_json_list(record["actual_images"]), base_url),
             statuses.get(record["status"], ""),
@@ -379,7 +390,7 @@ def workspace_info(slug: str, request: Request):
         "JOIN workspace_accounts wa ON wa.account_id = a.id WHERE wa.workspace_id = ? ORDER BY a.id",
         (workspace["id"],),
     )
-    return {
+    return conditional_json(encode_json({
         "name": workspace["name"],
         "slug": workspace["slug"],
         "accounts": [{
@@ -389,7 +400,7 @@ def workspace_info(slug: str, request: Request):
             "hideGroupUnread": bool(a["hide_group_unread"]),
         } for a in accounts],
         "config": load_settings(db, workspace["id"]),
-    }
+    }), request)
 
 
 @router.post("/conversations/{conversation_id}/read")
@@ -458,121 +469,65 @@ def dismiss_suggestion(body: dict, request: Request):
     return {"ok": True}
 
 
+def workspace_conversation_item(conversation: dict, account: dict, facts: MessageFacts,
+                                internal_ids: frozenset) -> dict:
+    """沿用导出的客户身份与昵称规则；仅在会话或账号的显示数据变化时组装。"""
+    account_name = account["username"] or account["corp_name"] or f"账号 {account['id']}"
+    conversation_type = canonical_conversation_type(
+        conversation["conversation_type"], conversation["wecom_conversation_id"])
+    wecom_id = conversation["wecom_conversation_id"]
+    peer_id = wecom_id if conversation_type == "group" else ""
+    nickname = ""
+    if conversation_type == "private":
+        peer_id, nickname, _ = private_conversation_profile(
+            conversation, facts.history, account_name, account["user_id"] or "")
+    # 系统提示不参与最后收发方向；所有已登记账号的原始 user_id 都用于排除内部消息。
+    pending = facts.last_direction == "in"
+    raw_unread = facts.unread_count(conversation["last_read_at"], internal_ids) if pending else 0
+    unread = 0 if conversation_type == "group" and account["hide_group_unread"] else raw_unread
+    display_name = conversation["display_name"] or wecom_id
+    if conversation_type == "private":
+        display_name = nickname or peer_id or "未知客户"
+    try:
+        suggestion_images = json.loads(conversation["suggestion_images"] or "[]")
+    except ValueError:
+        suggestion_images = []
+    return {
+        "id": conversation["conversation_id"],
+        "wecomConversationId": wecom_id,
+        "peerId": peer_id,
+        "peerIds": [peer_id] if conversation_type == "private" and peer_id else [],
+        "accountId": account["id"],
+        "accountName": account_name,
+        "name": display_name,
+        "mark": display_name[:1] or "客",
+        "preview": conversation["last_message"] or "",
+        "time": format_time(conversation["last_message_at"]),
+        "lastMessageAt": conversation["last_message_at"] or 0,
+        "messageVersion": conversation["message_version"] or 0,
+        "unread": unread,
+        "rawUnread": raw_unread,
+        "pending": pending,
+        "conversationType": conversation_type,
+        "offline": not account["logged_in"],
+        "suggestion": {
+            "status": conversation["suggestion_status"] or "",
+            "text": conversation["suggestion"] or "",
+            "action": conversation["suggestion_action"] or "",
+            "messageId": conversation["suggestion_message_id"] or "",
+            "recordId": conversation["suggestion_record_id"] or "",
+            "images": [f"/media/{name}" for name in suggestion_images],
+        },
+    }
+
+
 @router.get("/workspace/{slug}/conversations")
 def workspace_conversations(slug: str, request: Request):
-    """客服页的会话列表：该工作台下所有账号的会话，每个会话带未读数、待回复状态和 AI 建议。
-
-    这里不返回消息。会话可能有上千个，把所有消息一起返回会很慢；
-    消息在客服打开某个会话时单独读取（见 conversation_messages）。
-    """
-    db = get_db(request)
-    workspace = db.query_one("SELECT id FROM workspaces WHERE slug = ?", (slug,))
-    if not workspace:
+    """所有账号的会话列表；未变化内容复用缓存并支持 ETag 条件请求。"""
+    payload = cache_for(get_db(request)).conversations(slug, workspace_conversation_item)
+    if payload is None:
         raise HTTPException(404, "工作台不存在")
-    items = []
-    has_ai_records = ai_reply_records_available(db)
-    # 客户 ID 来自该账号私聊的入站发送者，群 ID 仍使用真实会话标识。
-    for account in db.query_all(
-        f"SELECT a.id, a.username, a.corp_name, a.logged_in, a.user_id, {account_settings_column(db)} AS hide_group_unread FROM accounts a "
-        "JOIN workspace_accounts wa ON wa.account_id = a.id WHERE wa.workspace_id = ? ORDER BY a.id",
-        (workspace["id"],),
-    ):
-        account_name = account["username"] or account["corp_name"] or f"账号 {account['id']}"
-        # 系统提示不改变普通聊天最后一次收发对应的待回复状态。
-        # 待回复和未读数：一次性统计出这个账号下所有会话的「最后一条消息是谁发的」和
-        # 「客户发来且还没看过的消息数」，避免对每个会话各查一遍（会话可能有上千个）
-        pending_ids: set[str] = set()
-        for row in db.query_all(
-                "SELECT conversation_id, direction FROM messages WHERE id IN "
-                "(SELECT MAX(id) FROM messages WHERE account_id = ? AND direction IN ('in', 'out') "
-                "GROUP BY conversation_id)", (str(account["id"]),)):
-            if row["direction"] == "in":
-                pending_ids.add(row["conversation_id"])
-        # 内部账号之间的消息照常保存和处理，只是不计入未读。
-        unread_rows = db.query_all(
-            "SELECT m.conversation_id, COUNT(*) AS n FROM messages m JOIN conversations c ON c.conversation_id = m.conversation_id "
-            "WHERE m.account_id = ? AND m.direction = 'in' AND m.received_at > COALESCE(c.last_read_at, 0) "
-            "AND NOT EXISTS (SELECT 1 FROM accounts sender WHERE COALESCE(sender.user_id, '') != '' "
-            "AND sender.user_id = m.sender_id) GROUP BY m.conversation_id",
-            (str(account["id"]),))
-        unread_counts = {row["conversation_id"]: row["n"] for row in unread_rows}
-        self_id = account["user_id"] or ""
-        private_history = private_history_map(db, account["id"])
-        # 每个账号一次读出建议绑定，避免列表中的每个会话单独查记录。
-        suggestion_records = {
-            (row["cid"], row["source_message_id"]): row["record_id"]
-            for row in db.query_all(
-                "SELECT cid, source_message_id, record_id FROM ai_reply_records WHERE account_id = ?",
-                (str(account["id"]),))
-        } if has_ai_records else {}
-        for conversation in db.query_all(
-            "SELECT conversation_id, wecom_conversation_id, display_name, conversation_type, last_message, last_message_at, "
-            "last_read_at, suggestion_status, suggestion, suggestion_action, suggestion_images, suggestion_message_id, "
-            "message_version FROM conversations WHERE account_id = ? ORDER BY last_message_at DESC",
-            (str(account["id"]),),
-        ):
-            conversation_id = conversation["conversation_id"]
-            conversation_type = canonical_conversation_type(
-                conversation["conversation_type"], conversation["wecom_conversation_id"])
-            # 群聊显示群 ID，私聊只显示入站消息中唯一确定的发送者 ID。
-            wecom_id = conversation["wecom_conversation_id"]
-            peer_id = wecom_id if conversation_type == "group" else ""
-            nickname = ""
-            if conversation_type == "private":
-                peer_id, nickname, _ = private_conversation_profile(
-                    conversation, private_history.get(conversation_id, []), account_name, self_id)
-            peer_ids_for_display = [peer_id] if conversation_type == "private" and peer_id else []
-            # 未读：最后一条是对方发来的，并且客服还没有在工作台里看过它。
-            # 最后一条是客服发的（不管是在工作台里发的，还是直接在企微里发的），不显示未读。
-            # 企微的已读上报只表示“对方看了我们的消息”，不能说明客服有没有看过，所以已读只由工作台记录。
-            # 按消息到达本服务器的时间比较，和已读时间用的是同一个时钟
-            pending = conversation_id in pending_ids
-            unread = unread_counts.get(conversation_id, 0) if pending else 0
-            raw_unread = unread
-            if conversation_type == "group" and account["hide_group_unread"]:
-                unread = 0
-            display_name = conversation["display_name"] or wecom_id
-            if conversation_type == "private":
-                display_name = nickname or peer_id or "未知客户"
-            try:
-                suggestion_images = json.loads(conversation["suggestion_images"] or "[]")
-            except ValueError:
-                suggestion_images = []
-            items.append({
-                # id 是本系统内部的会话标识，工作台接口都用它指定会话
-                "id": conversation_id,
-                # 企微里的真实会话 ID
-                "wecomConversationId": wecom_id,
-                "peerId": peer_id,
-                "peerIds": peer_ids_for_display,
-                "accountId": account["id"],
-                "accountName": account_name,
-                # 没有名称时显示企微的真实会话 ID，不把内部的会话标识显示给客服
-                "name": display_name,
-                "mark": display_name[:1] or "客",
-                "preview": conversation["last_message"] or "",
-                "time": format_time(conversation["last_message_at"]),
-                # 最后一条消息的时间（秒）
-                "lastMessageAt": conversation["last_message_at"] or 0,
-                # 消息的版本号：每来一条新消息或下载完成一张图片都加一。工作台据此判断要不要重新读取消息
-                "messageVersion": conversation["message_version"] or 0,
-                "unread": unread,
-                "rawUnread": raw_unread,
-                "pending": pending,
-                "conversationType": conversation_type,
-                "offline": not account["logged_in"],
-                "suggestion": {
-                    "status": conversation["suggestion_status"] or "",
-                    "text": conversation["suggestion"] or "",
-                    # reply 可以直接用；clarify 是向客户追问；transfer / reject 需要人工处理
-                    "action": conversation["suggestion_action"] or "",
-                    "messageId": conversation["suggestion_message_id"] or "",
-                    "recordId": suggestion_records.get(
-                        (conversation_id, conversation["suggestion_message_id"]), ""),
-                    "images": [f"/media/{name}" for name in suggestion_images],
-                },
-            })
-    return {"conversations": items}
+    return conditional_json(payload, request)
 
 
 @router.get("/conversations/{conversation_id}/messages")

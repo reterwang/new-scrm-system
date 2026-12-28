@@ -9,6 +9,7 @@ import hashlib
 import json
 import logging
 import os
+import queue
 import re
 import socket
 import subprocess
@@ -26,7 +27,7 @@ from .conversation_identity import (
     valid_peer_name, wecom_id_of_message,
 )
 from .db import Database, now_ts
-from .runtime_paths import CODE_DIR, MEDIA_DIR, active_task, active_work
+from .runtime_paths import CODE_DIR, MEDIA_DIR, active_config, active_task, active_work
 
 logger = logging.getLogger("qimu.wecom")
 
@@ -337,6 +338,8 @@ def probe_account_connection(client_id: int, node_ip: str, http_port: int | None
 # 登录状态每隔多久检测一次（秒）
 LOGIN_CHECK_SECONDS = 30
 _callback_account_checks: dict[tuple, float] = {}
+# 失败冷却只复用同一位置、原身份、命令端口及回报身份的结果；身份冲突仍须阻止归入旧账号。
+_callback_account_failures: dict[tuple, tuple[float, str]] = {}
 _callback_account_checks_lock = threading.Lock()
 _account_connection_locks: dict[tuple, threading.RLock] = {}
 
@@ -390,16 +393,10 @@ def check_account_login(db: Database, account) -> int | None:
         if verified:
             values["http_port"] = command_port
             values.update({
-                key: info[key] for key in ("username", "corp_name")
-                if not (account[key] or "").strip() and info[key]
+                key: info[key] for key in ("username", "corp_name") if info[key]
             })
         if any(account[key] != value for key, value in values.items()):
-            assignments = []
-            for key in values:
-                if key in {"username", "corp_name"}:
-                    assignments.append(f"{key} = CASE WHEN TRIM(COALESCE({key}, '')) = '' THEN ? ELSE {key} END")
-                else:
-                    assignments.append(f"{key} = ?")
+            assignments = [f"{key} = ?" for key in values]
             from .account_status_notifications import observe_statuses
             with db.transaction() as connection:
                 observed_at = now_ts()
@@ -408,11 +405,13 @@ def check_account_login(db: Database, account) -> int | None:
                     f"UPDATE accounts SET {', '.join(assignments)}, updated_at = ? "
                     "WHERE id = ? AND node_ip = ? AND client_id = ? AND user_id IS ? AND http_port IS ? "
                     "AND logged_in = ? AND updated_at = ? AND login_status_override IS ? "
-                    "AND login_status_marked_at IS ? AND last_message_received_at IS ?",
+                    "AND login_status_marked_at IS ? AND last_message_received_at IS ? "
+                    "AND username IS ? AND corp_name IS ?",
                     (*values.values(), now_ts(), int(account["id"]), account["node_ip"],
                      account["client_id"], account["user_id"], account["http_port"],
                      account["logged_in"], account["updated_at"], account["login_status_override"],
-                     account["login_status_marked_at"], account["last_message_received_at"])).rowcount
+                     account["login_status_marked_at"], account["last_message_received_at"],
+                     account["username"], account["corp_name"])).rowcount
                 if changed:
                     observe_statuses(connection, observed_at, [int(account["id"])])
             if not changed:
@@ -841,52 +840,85 @@ def ensure_node(db: Database, ip: str) -> None:
 
 
 def ensure_account(db: Database, ip: str, client_id: int, http_port: int | None = None,
-                   *, reported_user_id: str = "") -> int:
-    """同一接入位置只进行一次验证，避免同时到达的回调重复查询。"""
+                   *, reported_user_id: str = "", real_chat: bool = False) -> int:
+    """稳定身份的真实聊天立即入库；新位置和身份冲突仍在同位置锁内核实。"""
     with account_connection_lock(db, ip, client_id):
-        return _ensure_account(db, ip, client_id, http_port, reported_user_id)
+        return _ensure_account(db, ip, client_id, http_port, reported_user_id, real_chat=real_chat)
 
 
 def _ensure_account(db: Database, ip: str, client_id: int, http_port: int | None,
-                    reported_user_id: str) -> int:
+                    reported_user_id: str, *, real_chat: bool = False) -> int:
     """验证回调接入位置，再按稳定账号 ID 同步当前 IP、Client 和命令端口。"""
-    now = now_ts()
-    db.execute(
-        "INSERT OR IGNORE INTO accounts (node_ip, client_id, http_port, logged_in, created_at, updated_at) "
-        "VALUES (?, ?, ?, 0, ?, ?)",
-        (ip, client_id, http_port, now, now),
-    )
     row = db.query_one(
         "SELECT id, user_id, logged_in, http_port FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id))
+    if row is None:
+        now = now_ts()
+        db.execute(
+            "INSERT OR IGNORE INTO accounts (node_ip, client_id, http_port, logged_in, created_at, updated_at) "
+            "VALUES (?, ?, ?, 0, ?, ?)", (ip, client_id, http_port, now, now))
+        row = db.query_one(
+            "SELECT id, user_id, logged_in, http_port FROM accounts WHERE node_ip = ? AND client_id = ?", (ip, client_id))
     account_id = int(row["id"])
-    # 普通消息最多每 30 秒重查一次；新地址、未登录或尚未确认身份时立即检查。
     key = (str(db.path), ip, client_id, row["user_id"], row["http_port"])
+    failure_key = (*key, account_id, reported_user_id)
     checked_at = time.monotonic()
+    with _callback_account_checks_lock:
+        failure = _callback_account_failures.get(failure_key)
+        if failure is not None and checked_at >= failure[0]:
+            _callback_account_failures.pop(failure_key, None)
+            failure = None
+    # 已观察到身份冲突的回调在冷却内仍拒绝，不能用后续同内容回放绕过核对。
+    if failure is not None and failure[1]:
+        raise WelingError(failure[1])
+    # 该位置已核实过稳定身份，真实聊天又明确报告相同账号；登录恢复仍由主回调原路径登记。
+    # 缺少回报身份时不走此路径，继续按周期核实，30 秒登录检测也保持原规则。
+    if real_chat and row["user_id"] and reported_user_id == row["user_id"]:
+        return account_id
+    if failure is not None:
+        return account_id
     if row["user_id"] and row["logged_in"] and (not reported_user_id or reported_user_id == row["user_id"]):
         with _callback_account_checks_lock:
             previous = _callback_account_checks.get(key)
             if previous is not None and checked_at - previous < LOGIN_CHECK_SECONDS:
                 return account_id
+
+    def remember_failure(error: str = "") -> None:
+        with _callback_account_checks_lock:
+            expired = [item for item, value in _callback_account_failures.items() if value[0] <= checked_at]
+            for item in expired:
+                _callback_account_failures.pop(item, None)
+            _callback_account_failures[failure_key] = (time.monotonic() + LOGIN_CHECK_SECONDS, error)
+
     try:
         expected = reported_user_id or row["user_id"] or ""
         info, command_port = probe_account_connection(client_id, ip, row["http_port"], expected)
     except WelingError as exc:
         logger.warning("回调账号连接验证失败，保留原配置 node=%s client=%s account=%s: %s",
                        ip, client_id, account_id, exc)
-        if reported_user_id and row["user_id"] and reported_user_id != row["user_id"]:
+        conflict = bool(reported_user_id and row["user_id"] and reported_user_id != row["user_id"])
+        remember_failure(str(exc) if conflict else "")
+        if conflict:
             raise
         return account_id
     if info is None:
-        if reported_user_id and row["user_id"] and reported_user_id != row["user_id"]:
-            raise WelingError("新登录账号尚未通过微灵验证，暂不归入旧账号")
+        conflict = bool(reported_user_id and row["user_id"] and reported_user_id != row["user_id"])
+        error = "新登录账号尚未通过微灵验证，暂不归入旧账号" if conflict else ""
+        remember_failure(error)
+        if error:
+            raise WelingError(error)
         return account_id
     if reported_user_id and info["user_id"] != reported_user_id:
-        raise WelingError("回调账号与微灵当前 Client 的身份不符，等待重新确认")
+        error = "回调账号与微灵当前 Client 的身份不符，等待重新确认"
+        remember_failure(error)
+        raise WelingError(error)
     if row["user_id"] and info["user_id"] != row["user_id"] and not reported_user_id:
-        raise WelingError("Client 身份已变化，需要回调账号信息验证后重新绑定")
+        error = "Client 身份已变化，需要回调账号信息验证后重新绑定"
+        remember_failure(error)
+        raise WelingError(error)
     verified_id = save_account_info(db, account_id, info, ip, client_id, command_port)
     with _callback_account_checks_lock:
-        _callback_account_checks[(str(db.path), ip, client_id, info["user_id"], command_port)] = checked_at
+        _callback_account_failures.pop(failure_key, None)
+        _callback_account_checks[(str(db.path), ip, client_id, info["user_id"], command_port)] = time.monotonic()
     return verified_id
 
 
@@ -910,6 +942,7 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
         observe_statuses(connection, now, [account_id])
         existing = connection.execute(
             "SELECT id FROM accounts WHERE user_id = ? AND id != ?", (info["user_id"], account_id)).fetchone()
+        migrated = False
         if source["user_id"] and source["user_id"] != info["user_id"]:
             # Client 被另一个账号接管时，旧账号只解除连接，不移动它的聊天和分组。
             # 非正 Client 表示历史账号已无活动绑定，后台不会再向这个 Client 发查询。
@@ -927,6 +960,7 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
             keep_id = int(existing["id"]) if existing else account_id
             if keep_id != account_id:
                 merge_temporary_account(connection, account_id, keep_id)
+                migrated = True
         current = connection.execute(
             "SELECT username, corp_name FROM accounts WHERE id = ?", (keep_id,)
         ).fetchone()
@@ -940,9 +974,11 @@ def save_account_info(db: Database, account_id: int, info: dict[str, str], ip: s
             (info["user_id"], username, corp_name, ip, client_id, http_port or DEFAULT_WELING_PORT, now, keep_id),
         )
         observe_statuses(connection, now, [keep_id, account_id])
-        problems = connection.execute("PRAGMA foreign_key_check").fetchall()
-        if problems:
-            raise RuntimeError(f"合并账号后外键检查未通过，共 {len(problems)} 处")
+        # 稳定账号只更新连接和资料，不扫描整库；只有迁移过会话/消息引用才核对外键。
+        if migrated:
+            problems = connection.execute("PRAGMA foreign_key_check").fetchall()
+            if problems:
+                raise RuntimeError(f"合并账号后外键检查未通过，共 {len(problems)} 处")
         connection.execute("COMMIT")
     except BaseException:
         if connection.in_transaction:
@@ -1147,100 +1183,260 @@ def peer_of(conversation_id: str, self_id: str) -> str | None:
     return private_peer_of(conversation_id, self_id)
 
 
-def resolve_private_name(db: Database, conversation_id: str, account_id: int, node_ip: str) -> None:
-    """从同账号的对端入站历史或经 ID 校验的联系人资料修复私聊名称。"""
-    account = db.query_one("SELECT user_id, username FROM accounts WHERE id = ?", (int(account_id),))
-    if not account:
+# 会话资料只在固定后台线程里补查。队列满时由持久会话的轮询补扫恢复，不阻塞消息回调。
+METADATA_WORKERS = 4
+METADATA_PENDING_LIMIT = 128
+METADATA_RETRY_SECONDS = 60
+METADATA_SCAN_SECONDS = 15
+METADATA_SCAN_PAGE = 64
+_metadata_queue = queue.Queue(maxsize=METADATA_PENDING_LIMIT)
+_metadata_lock = threading.Lock()
+_metadata_workers: list[threading.Thread] = []
+_metadata_pending: set[tuple] = set()
+_metadata_retry_after: dict[tuple, float] = {}
+_metadata_monitors: set[str] = set()
+
+
+def _metadata_generation():
+    return (active_config().get("backend") or {}).get("activationId", "standalone")
+
+
+def _account_location(account) -> tuple:
+    return (int(account["id"]), account["user_id"], account["node_ip"],
+            int(account["client_id"]), account["http_port"])
+
+
+def _metadata_account(db: Database, account_id: int, expected: dict | None = None) -> dict | None:
+    row = db.query_one(
+        "SELECT id, user_id, username, node_ip, client_id, http_port FROM accounts WHERE id = ?", (account_id,))
+    if row is None or not row["user_id"] or int(row["client_id"]) <= 0:
+        return None
+    account = dict(row)
+    if expected is not None and _account_location(account) != _account_location(expected):
+        return None
+    return account
+
+
+def _metadata_account_current(connection, account: dict) -> bool:
+    current = connection.execute(
+        "SELECT id, user_id, node_ip, client_id, http_port FROM accounts WHERE id = ?", (account["id"],)).fetchone()
+    return current is not None and _account_location(current) == _account_location(account)
+
+
+def _metadata_worker() -> None:
+    while True:
+        key, db, kind, account, conversation_id, generation = _metadata_queue.get()
+        try:
+            with active_work() as admitted:
+                if (admitted and generation == _metadata_generation()
+                        and _metadata_account(db, account["id"], account) is not None):
+                    if kind == "group_names":
+                        resolve_group_name(db, {"conversation_id": conversation_id}, account["id"],
+                                           account["node_ip"], expected_account=account)
+                    elif kind == "private_name":
+                        resolve_private_name(db, conversation_id, account["id"], account["node_ip"],
+                                             expected_account=account)
+                    else:
+                        cache_group_members(db, {"conversation_id": conversation_id, "account_id": account["id"]},
+                                            account["node_ip"], expected_account=account)
+        except Exception as exc:
+            logger.warning("后台会话资料补查失败 kind=%s account=%s conversation=%s: %s",
+                           kind, account["id"], conversation_id, exc)
+        finally:
+            with _metadata_lock:
+                _metadata_pending.discard(key)
+                # 空结果和失败也冷却；群列表未包含目标群时不会被每条回调重新触发。
+                _metadata_retry_after[key] = time.monotonic() + METADATA_RETRY_SECONDS
+            _metadata_queue.task_done()
+
+
+def _enqueue_metadata(db: Database, kind: str, account: dict, conversation_id: str) -> bool:
+    generation = _metadata_generation()
+    target = "" if kind == "group_names" else conversation_id
+    key = (str(db.path), generation, kind, *_account_location(account), target)
+    with _metadata_lock:
+        if key in _metadata_pending or time.monotonic() < _metadata_retry_after.get(key, 0):
+            return False
+        try:
+            while len(_metadata_workers) < METADATA_WORKERS:
+                worker = threading.Thread(target=_metadata_worker, daemon=True,
+                                          name=f"conversation-metadata-{len(_metadata_workers) + 1}")
+                worker.start()
+                _metadata_workers.append(worker)
+        except RuntimeError:
+            logger.exception("会话资料后台线程暂时无法启动，将由轮询补扫重试")
+            return False
+        _metadata_pending.add(key)
+        try:
+            _metadata_queue.put_nowait((key, db, kind, dict(account), conversation_id, generation))
+        except queue.Full:
+            _metadata_pending.discard(key)
+            return False
+    return True
+
+
+def _private_name_missing(conversation, account) -> bool:
+    actual = conversation["wecom_conversation_id"]
+    peers = private_peer_ids(actual, account["user_id"])
+    peer_id = next(iter(peers)) if len(peers) == 1 else ""
+    name = (conversation["display_name"] or "").strip()
+    return bool(peers) and (name in peers or not valid_peer_name(
+        name, peer_id, account["user_id"], account["username"], actual))
+
+
+def _schedule_conversation_metadata(db: Database, conversation, account: dict,
+                                    *, needs_members: bool | None = None) -> None:
+    cid = conversation["conversation_id"]
+    if conversation["conversation_type"] == "group":
+        if not group_name_known(db, cid, conversation["wecom_conversation_id"], conversation["display_name"]):
+            _enqueue_metadata(db, "group_names", account, cid)
+        if needs_members is False or db.query_one(
+                "SELECT 1 FROM group_members WHERE conversation_id = ? LIMIT 1", (cid,)):
+            return
+        if needs_members is None:
+            needs_members = db.query_one(
+                "SELECT 1 FROM messages WHERE conversation_id = ? AND mentions IS NOT NULL "
+                "AND mentions NOT IN ('', '[]') LIMIT 1", (cid,)) is not None
+        if needs_members:
+            _enqueue_metadata(db, "group_members", account, cid)
+    elif conversation["conversation_type"] == "private" and _private_name_missing(conversation, account):
+        _enqueue_metadata(db, "private_name", account, cid)
+
+
+def queue_conversation_metadata(db: Database, message: dict, account_id: int) -> None:
+    """提交消息后只登记有限后台工作，不在回调中等待微灵。"""
+    with active_work() as admitted:
+        if not admitted:
+            return
+        account = _metadata_account(db, account_id)
+        if account is None:
+            return
+        conversation = db.query_one(
+            "SELECT conversation_id, account_id, conversation_type, wecom_conversation_id, display_name "
+            "FROM conversations WHERE conversation_id = ? AND account_id = ?",
+            (message["conversation_id"], str(account_id)))
+        if conversation is not None:
+            _schedule_conversation_metadata(db, conversation, account, needs_members=bool(message.get("mentions")))
+
+
+@active_task
+def resolve_private_name(db: Database, conversation_id: str, account_id: int, node_ip: str,
+                         *, expected_account: dict | None = None) -> None:
+    """从同账号历史或已核实对端的联系人资料补名，迟到结果不覆盖新账号位置。"""
+    account = _metadata_account(db, account_id, expected_account)
+    if account is None:
         return
     account_ref = str(account_id)
     conversation = db.query_one(
         "SELECT display_name, wecom_conversation_id FROM conversations "
         "WHERE account_id = ? AND conversation_id = ? AND conversation_type = 'private'",
         (account_ref, conversation_id))
-    if not conversation:
+    if not conversation or not _private_name_missing(conversation, account):
         return
     wecom_id = conversation["wecom_conversation_id"]
-    self_id = account["user_id"] or ""
-    self_name = account["username"] or ""
+    self_id, self_name = account["user_id"], account["username"] or ""
     peer_ids = private_peer_ids(wecom_id, self_id)
-    if not peer_ids:
-        return
     peer_id = next(iter(peer_ids)) if len(peer_ids) == 1 else ""
-    display_name = (conversation["display_name"] or "").strip()
-    if display_name not in peer_ids and valid_peer_name(display_name, peer_id, self_id, self_name, wecom_id):
-        return
     name = ""
     for sender in db.query_all(
             "SELECT sender_id, sender_name FROM messages WHERE account_id = ? AND conversation_id = ? "
-            "AND direction = 'in' ORDER BY id DESC",
-            (account_ref, conversation_id)):
+            "AND direction = 'in' ORDER BY id DESC", (account_ref, conversation_id)):
         name = private_sender_name(sender["sender_id"], sender["sender_name"], peer_ids, self_id, self_name, wecom_id)
         if name:
             break
     if not name and peer_id:
-        host, client_id, http_port = account_endpoint(db, account_id, node_ip)
-        peer = lookup_user(host, client_id, peer_id, http_port=http_port)
+        peer = lookup_user(account["node_ip"], account["client_id"], peer_id, http_port=account["http_port"])
         if peer and peer["user_id"] == peer_id:
             name = valid_peer_name(peer["name"], peer_id, self_id, self_name, wecom_id)
     if name:
-        # 查询微灵期间其他请求可能已补好名称，只替换本次读到的旧值。
-        db.execute(
-            "UPDATE conversations SET display_name = ?, updated_at = ? "
-            "WHERE account_id = ? AND conversation_id = ? AND conversation_type = 'private' "
-            "AND display_name IS ?",
-            (name, now_ts(), account_ref, conversation_id, conversation["display_name"]))
-
-
-def cache_group_members(db: Database, message: dict[str, Any], node_ip: str) -> None:
-    """把群成员列表存进 group_members 表。这个账号下的这个群已经有缓存时跳过。
-
-    缓存按内部会话标识存放（每个账号各一份），向微灵查询时用企微的真实群 ID。
-    """
-    conversation_id = message["conversation_id"]
-    if db.query_one("SELECT 1 FROM group_members WHERE conversation_id = ? LIMIT 1", (conversation_id,)):
-        return
-    try:
-        endpoint = account_endpoint(db, int(message["account_id"]), node_ip)
-        members = group_members(endpoint[0], endpoint[1], wecom_id_of_message(message), http_port=endpoint[2])
-    except WelingError as exc:
-        logger.warning("获取群成员失败 conversation=%s: %s", conversation_id, exc)
-        return
-    now = now_ts()
-    for member in members:
-        db.execute("INSERT OR REPLACE INTO group_members (conversation_id, user_id, name, updated_at) VALUES (?, ?, ?, ?)",
-                   (conversation_id, member["userId"], member["name"], now))
+        with db.transaction() as connection:
+            if not _metadata_account_current(connection, account):
+                return
+            connection.execute(
+                "UPDATE conversations SET display_name = ?, updated_at = ? "
+                "WHERE account_id = ? AND conversation_id = ? AND conversation_type = 'private' "
+                "AND wecom_conversation_id = ? AND display_name IS ?",
+                (name, now_ts(), account_ref, conversation_id, wecom_id, conversation["display_name"]))
 
 
 @active_task
-def resolve_group_name(db: Database, message: dict[str, Any], account_id: int, node_ip: str) -> None:
-    """给群会话补上群名。
-
-    群消息的回调报文里通常没有群名，所以向微灵查询这个账号所在的群列表。
-    一次查询能得到全部群名，顺带把这个账号下其他还没有名字的群会话一起补上。
-    已经有群名的会话不再查询，避免每条群消息都去问微灵。
-    """
+def cache_group_members(db: Database, message: dict[str, Any], node_ip: str,
+                        *, expected_account: dict | None = None) -> None:
+    """后台补齐缺失成员，单次提交整批缓存，避免覆盖查询期间产生的新缓存。"""
     conversation_id = message["conversation_id"]
+    if db.query_one("SELECT 1 FROM group_members WHERE conversation_id = ? LIMIT 1", (conversation_id,)):
+        return
+    account = _metadata_account(db, int(message["account_id"]), expected_account)
+    if account is None:
+        return
+    conversation = db.query_one(
+        "SELECT wecom_conversation_id FROM conversations WHERE conversation_id = ? "
+        "AND account_id = ? AND conversation_type = 'group'", (conversation_id, str(account["id"])))
+    if conversation is None:
+        return
+    actual = conversation["wecom_conversation_id"]
+    try:
+        members = group_members(account["node_ip"], account["client_id"], actual, http_port=account["http_port"])
+    except WelingError as exc:
+        logger.warning("获取群成员失败 conversation=%s: %s", conversation_id, exc)
+        return
+    if not members:
+        return
+    names = {member["userId"]: member["name"] for member in members}
+    with db.transaction() as connection:
+        if not _metadata_account_current(connection, account):
+            return
+        current = connection.execute(
+            "SELECT 1 FROM conversations WHERE conversation_id = ? AND account_id = ? "
+            "AND conversation_type = 'group' AND wecom_conversation_id = ?",
+            (conversation_id, str(account["id"]), actual)).fetchone()
+        if current is None:
+            return
+        old = {row["user_id"]: row["name"] for row in connection.execute(
+            "SELECT user_id, name FROM group_members WHERE conversation_id = ?", (conversation_id,))}
+        if old:
+            return
+        now = now_ts()
+        connection.execute("DELETE FROM group_members WHERE conversation_id = ?", (conversation_id,))
+        connection.executemany(
+            "INSERT INTO group_members (conversation_id, user_id, name, updated_at) VALUES (?, ?, ?, ?)",
+            [(conversation_id, user_id, name, now) for user_id, name in names.items()])
+        if old != names:
+            connection.execute(
+                "UPDATE conversations SET message_version = COALESCE(message_version, 0) + 1, updated_at = ? "
+                "WHERE conversation_id = ?", (now, conversation_id))
+
+
+@active_task
+def resolve_group_name(db: Database, message: dict[str, Any], account_id: int, node_ip: str,
+                       *, expected_account: dict | None = None) -> None:
+    """后台查询该账号全部群名；读取及提交均使用同一已核实账号位置。"""
+    conversation_id = message["conversation_id"]
+    account = _metadata_account(db, account_id, expected_account)
+    if account is None:
+        return
     if message.get("room_name"):
-        db.execute("UPDATE conversations SET display_name = ?, updated_at = ? "
-                   "WHERE account_id = ? AND conversation_id = ? AND conversation_type = 'group'",
-                   (message["room_name"], now_ts(), str(account_id), conversation_id))
+        with db.transaction() as connection:
+            if _metadata_account_current(connection, account):
+                connection.execute("UPDATE conversations SET display_name = ?, updated_at = ? "
+                                   "WHERE account_id = ? AND conversation_id = ? AND conversation_type = 'group'",
+                                   (message["room_name"], now_ts(), str(account_id), conversation_id))
         return
     row = db.query_one("SELECT display_name, wecom_conversation_id FROM conversations "
                        "WHERE account_id = ? AND conversation_id = ? AND conversation_type = 'group'",
                        (str(account_id), conversation_id))
-    if not row:
+    if not row or group_name_known(db, conversation_id, row["wecom_conversation_id"], row["display_name"]):
         return
-    if group_name_known(db, conversation_id, row["wecom_conversation_id"], row["display_name"]):
-        return
-    account = db.query_one("SELECT client_id, http_port FROM accounts WHERE id = ?", (int(account_id),))
-    if not account:
-        return
+    # 异步查询期间可能收到带新群名的回调，写回时只更新仍与查询前一致的会话。
+    snapshot = [dict(item) for item in db.query_all(
+        "SELECT conversation_id, wecom_conversation_id, display_name FROM conversations "
+        "WHERE account_id = ? AND conversation_type = 'group'", (str(account_id),))]
     try:
-        names = group_names(node_ip, int(account["client_id"]), account["http_port"])
+        names = group_names(account["node_ip"], account["client_id"], account["http_port"])
     except WelingError as exc:
         logger.info("查询群名失败 account=%s: %s", account_id, exc)
         return
-    remember_group_names(db, names, account_id)
+    remember_group_names(db, names, account_id, expected_account=account, snapshot=snapshot)
 
 
 def group_name_known(db: Database, conversation_id: str, wecom_conversation_id: str, display_name: str) -> bool:
@@ -1257,36 +1453,73 @@ def group_name_known(db: Database, conversation_id: str, wecom_conversation_id: 
     )
 
 
-def remember_group_names(db: Database, names: dict[str, str], account_id: int) -> None:
-    """把查到的群名写到这个账号下对应的群会话上。
-
-    查询是按账号进行的，群名只写到这个账号的会话上，不动别的账号下的同一个群。
-    """
-    now = now_ts()
-    for wecom_id, name in names.items():
-        db.execute(
+@active_task
+def remember_group_names(db: Database, names: dict[str, str], account_id: int,
+                         *, expected_account: dict | None = None, snapshot: list[dict]) -> None:
+    """群名批量提交；保护查询期间收到的新名称和账号位置变化。"""
+    if not names:
+        return
+    account = _metadata_account(db, account_id, expected_account)
+    if account is None:
+        return
+    with db.transaction() as connection:
+        if not _metadata_account_current(connection, account):
+            return
+        now = now_ts()
+        connection.executemany(
             "UPDATE conversations SET display_name = ?, updated_at = ? "
-            "WHERE account_id = ? AND wecom_conversation_id = ? AND conversation_type = 'group' AND display_name != ?",
-            (name, now, str(account_id), wecom_id, name),
-        )
+            "WHERE account_id = ? AND conversation_id = ? AND wecom_conversation_id = ? "
+            "AND conversation_type = 'group' AND display_name IS ?",
+            [(names[item["wecom_conversation_id"]], now, str(account_id), item["conversation_id"],
+              item["wecom_conversation_id"], item["display_name"]) for item in snapshot
+             if names.get(item["wecom_conversation_id"]) and names[item["wecom_conversation_id"]] != item["display_name"]])
+
+
+def _scan_conversation_metadata(db: Database, cursor: str) -> str:
+    """每轮仅按会话主键向后读一页，消息查询只限缺失资料的具体会话。"""
+    rows = db.query_all(
+        "SELECT c.conversation_id, c.account_id, c.conversation_type, c.wecom_conversation_id, c.display_name "
+        "FROM conversations c WHERE c.conversation_id > ? ORDER BY c.conversation_id LIMIT ?",
+        (cursor, METADATA_SCAN_PAGE))
+    accounts = {}
+    for conversation in rows:
+        account_ref = conversation["account_id"]
+        if not str(account_ref).isdigit():
+            continue
+        account_id = int(account_ref)
+        if account_id not in accounts:
+            accounts[account_id] = _metadata_account(db, account_id)
+        account = accounts[account_id]
+        if account is not None:
+            _schedule_conversation_metadata(db, conversation, account)
+    return rows[-1]["conversation_id"] if len(rows) == METADATA_SCAN_PAGE else ""
 
 
 def backfill_group_names(db: Database) -> None:
-    """服务启动时，给还没有群名的群会话补查一次群名。每个账号只查一次。"""
-    with active_work() as admitted:
-        if not admitted:
+    """低频恢复缺失会话资料：队列满、空结果和重启后均不依赖新消息触发。"""
+    key = str(db.path)
+    with _metadata_lock:
+        if key in _metadata_monitors:
             return
-        accounts = {int(row["id"]): row for row in db.query_all("SELECT id, node_ip FROM accounts")}
-        conversations = db.query_all(
-            "SELECT conversation_id, account_id FROM conversations WHERE conversation_type = 'group'")
-    done: set[int] = set()
-    for conversation in conversations:
-        account_id = int(conversation["account_id"]) if str(conversation["account_id"]).isdigit() else None
-        account = accounts.get(account_id)
-        if not account or account_id in done:
-            continue
-        done.add(account_id)
-        resolve_group_name(db, {"conversation_id": conversation["conversation_id"]}, account_id, account["node_ip"])
+        _metadata_monitors.add(key)
+    cursor = ""
+    pause = threading.Event()
+    try:
+        while True:
+            try:
+                with active_work() as admitted:
+                    if admitted:
+                        cursor = _scan_conversation_metadata(db, cursor)
+                with _metadata_lock:
+                    expired = [item for item, deadline in _metadata_retry_after.items() if deadline <= time.monotonic()]
+                    for item in expired:
+                        _metadata_retry_after.pop(item, None)
+            except Exception as exc:
+                logger.warning("会话资料恢复扫描失败: %s", exc)
+            pause.wait(METADATA_SCAN_SECONDS)
+    finally:
+        with _metadata_lock:
+            _metadata_monitors.discard(key)
 
 
 def store_new_friend_notice(db: Database, notice: dict[str, Any], account_id: int) -> bool:
@@ -1412,6 +1645,10 @@ def store_message(db: Database, message: dict[str, Any], account_id: int, node_i
                 "message_version = COALESCE(message_version, 0) + 1 WHERE conversation_id = ?",
                 (last_message, now, now, conversation_id),
             )
+            # 回调已携带群名时直接随消息保存；缺失资料再交给后台，不等待网络查询。
+            if is_group and display_name:
+                connection.execute("UPDATE conversations SET display_name = ? WHERE conversation_id = ?",
+                                   (display_name, conversation_id))
             from .message_dispatch import enqueue
             pending_message = {**message, "conversation_id": conversation_id,
                                "wecom_conversation_id": wecom_conversation_id,
@@ -1427,13 +1664,11 @@ def store_message(db: Database, message: dict[str, Any], account_id: int, node_i
     message["wecom_conversation_id"] = wecom_conversation_id
     message["message_row_id"] = cursor.lastrowid
 
-    if is_group:
-        resolve_group_name(db, message, account_id, node_ip)
-    else:
-        resolve_private_name(db, conversation_id, account_id, node_ip)
-    # 群消息里带了 @ 时，缓存一份群成员，聊天记录里才能把成员 ID 显示成名称
-    if message.get("mentions") and conversation_type == "group":
-        cache_group_members(db, message, node_ip)
+    try:
+        queue_conversation_metadata(db, message, account_id)
+    except Exception as exc:
+        # 元信息可从已提交会话恢复，不让可选补查影响本条回调的成功响应。
+        logger.warning("登记会话资料补查失败 conversation=%s，将由轮询恢复: %s", conversation_id, exc)
     if is_image:
         import threading
         threading.Thread(target=download_image_with_retry,

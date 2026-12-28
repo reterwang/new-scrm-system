@@ -12,7 +12,7 @@
       <div class="account-stack" id="accountRail"></div>
       <span class="rail-rule" aria-hidden="true"></span>
       <!-- 会话类型筛选：全部对话、群聊、私聊三项中始终选中一项。选「全部对话」时显示混合列表；再点一次已选中的群聊或私聊也回到全部 -->
-      <button class="rail-avatar rail-filter" type="button" id="allFilterButton" aria-label="全部对话" title="显示全部对话" aria-pressed="false"><svg><use href="./icons.svg#i-inbox"></use></svg><span class="rail-badge" data-type-badge="" hidden></span></button>
+      <button class="rail-avatar rail-filter is-active" type="button" id="allFilterButton" aria-label="全部对话" title="显示全部对话" aria-pressed="true"><svg><use href="./icons.svg#i-inbox"></use></svg><span class="rail-badge" data-type-badge="" hidden></span></button>
       <button class="rail-avatar rail-filter" type="button" id="groupFilterButton" aria-label="群聊" title="只看群聊" aria-pressed="false"><svg><use href="./icons.svg#i-users"></use></svg><span class="rail-badge" data-type-badge="group" hidden></span></button>
       <button class="rail-avatar rail-filter" type="button" id="privateFilterButton" aria-label="私聊" title="只看私聊" aria-pressed="false"><svg><use href="./icons.svg#i-user"></use></svg><span class="rail-badge" data-type-badge="private" hidden></span></button>
       <button class="rail-avatar" type="button" id="exportPrivateButton" aria-label="导出会话数据" title="导出当前账号的会话数据" aria-haspopup="dialog" aria-controls="privateExportDialog" aria-expanded="false" disabled><svg><use href="./icons.svg#i-down"></use></svg></button>
